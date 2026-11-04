@@ -2,7 +2,6 @@
 #define kvlGMMLikelihoodImageFilter_h
 
 #include "itkImageToImageFilter.h"
-#include "kvlLikelihoodImageFilterBase.h"
 #include "itkArray.h"
 #include <vector>
 
@@ -24,7 +23,9 @@ namespace kvl
 
 template< typename TInputImage > 
 class GMMLikelihoodImageFilter:
-  public LikelihoodImageFilterBase< TInputImage >
+  public itk::ImageToImageFilter< TInputImage,
+                                  itk::Image< itk::Array< typename TInputImage::PixelType >,
+                                              TInputImage::ImageDimension > >
 {
 public:
 
@@ -33,7 +34,7 @@ public:
   typedef itk::SmartPointer< const Self >  ConstPointer;
   itkNewMacro(Self);
 
-  itkTypeMacro(GMMLikelihoodImageFilter, LikelihoodImageFilterBase);
+  itkTypeMacro(GMMLikelihoodImageFilter, itk::ImageToImageFilter);
 
   itkStaticConstMacro(Dimension, unsigned int, TInputImage::ImageDimension);
 
@@ -43,7 +44,7 @@ public:
   typedef typename OutputImageType::PixelType  OutputPixelType;
   typedef typename itk::NumericTraits< OutputPixelType >::ValueType  OutputPixelValueType;
   typedef typename InputImageType::RegionType  RegionType;
-  typedef LikelihoodImageFilterBase< InputImageType >  Superclass;
+  typedef itk::ImageToImageFilter< InputImageType, OutputImageType >  Superclass;
 
   /** */
   void SetParameters( const std::vector< vnl_vector< double > >& means, 

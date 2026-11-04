@@ -16,7 +16,6 @@ AtlasMeshDeformationOptimizer
 
   m_IterationNumber = 0;
   m_MaximumNumberOfIterations = 1000 /* itk::NumericTraits< unsigned int >::max() */;
-  m_IterationEventResolution = 10;
   m_Initialized = false;
   m_Verbose = false;
   m_Calculator = 0;
@@ -67,32 +66,6 @@ AtlasMeshDeformationOptimizer
 
   
 }
-  
-  
-  
-//
-//
-//
-bool
-AtlasMeshDeformationOptimizer
-::Go()
-{
-  bool hasMoved = false;
-  while ( true )
-    {
-    const double  maximalDeformation = this->Step();
-    if ( maximalDeformation > 0.0 )
-      {
-      hasMoved = true;  
-      }
-    else
-      {
-      break;
-      }  
-    }  
-  
-  return hasMoved;  
-}
 
 
 
@@ -107,7 +80,6 @@ AtlasMeshDeformationOptimizer
   // Test if we're running out of time
   if ( m_IterationNumber >= m_MaximumNumberOfIterations )
     {
-    this->InvokeEvent( DeformationEndEvent() );
     return 0.0;  
     }
 
@@ -128,17 +100,12 @@ AtlasMeshDeformationOptimizer
     {
     std::cout << "Something wrong with finding and/or optimizing the search direction -- giving up" << std::endl; 
     std::cout << "(" << err << ")" << std::endl;  
-    this->InvokeEvent( DeformationEndEvent() );
     return 0.0;  
     }
     
   m_Mesh->SetPoints( m_Position ); 
   //std::cout << "m_Mesh->GetPoints()->Begin().Value(): " << m_Mesh->GetPoints()->Begin().Value() << std::endl;
   
-  if ( !( m_IterationNumber % m_IterationEventResolution ) )
-    {
-    this->InvokeEvent( DeformationIterationEvent() );
-    }
     
     
   // Test if we need to stop
@@ -150,7 +117,6 @@ AtlasMeshDeformationOptimizer
         {
         std::cout << "Optimizer: maximalDeformation is too small; stopping" << std::endl;
         }
-      this->InvokeEvent( DeformationEndEvent() );
       return 0.0;  
       }
     }
@@ -311,7 +277,6 @@ AtlasMeshDeformationOptimizer
   
   m_Initialized = true;
   
-  this->InvokeEvent( DeformationStartEvent() );
   
 }
 
@@ -493,16 +458,9 @@ AtlasMeshDeformationOptimizer
     // If a fitted cubic polynomial has a minimum ("cubic interpolation") use it,
     // but make sure to expand sufficiently to reach alphaMax within maximumOfBracketingIterations
     // iterations (and never beyond alphaMax
-#if 0
-    const double  allowableRangeMin = exp( log( startAlpha ) + 
-                                           ( log( alphaMax ) - log( startAlpha ) ) /
-                                           maximumOfBracketingIterations * 
-                                           ( bracketingIterationNumber + 1 ) ); 
-#else
     const double  allowableRangeMin = exp( log( alpha ) + 
                                            ( log( alphaMax ) - log( alpha ) ) /
                                            ( maximumOfBracketingIterations - bracketingIterationNumber ) ); 
-#endif
     const double  allowableRangeMax = alphaMax;
     const double  d1 = previousDirectionalDerivative + directionalDerivative - 
                        3 * ( previousCost - cost ) / ( previousAlpha - alpha );
@@ -671,28 +629,6 @@ AtlasMeshDeformationOptimizer
       acceptableRangeMax = lowAlpha - 0.1 * ( lowAlpha - highAlpha );
       }
 
-#if 0      
-    if ( alpha < acceptableRangeMin )
-      {
-      alpha = ( acceptableRangeMin + acceptableRangeMax ) / 2;
-      std::cout << "    Too small for current range [" 
-                << leftAlpha * maximalDeformationOfSearchDirection 
-                << " " 
-                << rightAlpha * maximalDeformationOfSearchDirection 
-                << "]; using middle instead: "
-                << alpha * maximalDeformationOfSearchDirection << std::endl;
-      }
-    else if ( alpha > acceptableRangeMax )
-      {
-      alpha = ( acceptableRangeMin + acceptableRangeMax ) / 2;
-      std::cout << "    Too big for current range [" 
-                << leftAlpha * maximalDeformationOfSearchDirection 
-                << " " 
-                << rightAlpha * maximalDeformationOfSearchDirection 
-                << "]; using middle instead: "
-                << alpha * maximalDeformationOfSearchDirection << std::endl;
-      }
-#else
     if ( alpha < acceptableRangeMin )
       {
       alpha = acceptableRangeMin;
@@ -719,7 +655,6 @@ AtlasMeshDeformationOptimizer
                   << alpha * maximalDeformationOfSearchDirection << std::endl;
         }            
       }
-#endif
     
     // Evaluate cost function: [ cost gradient ] = tryFunction( x + alpha * p );
     AtlasMesh::PointsContainer::Pointer  position = nullptr;

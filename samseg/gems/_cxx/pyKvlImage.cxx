@@ -1,211 +1,168 @@
 #include "pyKvlImage.h"
-#include "itkCastImageFilter.h"
-#include "itkMGHImageIOFactory.h"
-#include "pyKvlNumpy.h"
-#include "pyKvlTransform.h"
-#include <pybind11/numpy.h>
-#include <itkImageFileWriter.h>
+#include <algorithm>
+#include <limits>
+#include "itkChangeInformationImageFilter.h"
 #include "itkDiscreteGaussianImageFilter.h"
+#include "itkImageFileReader.h"
+#include "itkImageFileWriter.h"
+#include "itkRegionOfInterestImageFilter.h"
 
-static bool mgh_factory_is_loaded;
-void load_mgh_factory() {
-    if (!mgh_factory_is_loaded) {
-        mgh_factory_is_loaded = true;
-        // Add support for MGH file format to ITK. An alternative way to add this by default would be
-        // to edit ITK's itkImageIOFactory.cxx and explicitly adding it in the code there.
-        itk::ObjectFactoryBase::RegisterFactory( itk::MGHImageIOFactory::New() );
+static TransformPointer ImageToWorldTransform(const itk::ImageBase<3> *image) {
+    TransformType::MatrixType scale;
+    TransformType::OffsetType offset;
+    for ( int i = 0; i < 3; i++ ) {
+        scale[ i ][ i ] = image->GetSpacing()[ i ];
+        offset[ i ] = image->GetOrigin()[ i ];
     }
+
+    TransformPointer transform = TransformType::New();
+    transform->SetMatrix( image->GetDirection() * scale );
+    transform->SetOffset( offset );
+    return transform;
 }
 
-py::array_t<float> KvlImage::image_to_numpy(ImagePointer image) {
-    auto region = image->GetLargestPossibleRegion();
+NumpyArray<float> KvlImage::image_to_numpy(ImagePointer image) {
+    auto region = image->GetBufferedRegion();
     auto shape = region.GetSize();
     auto* const buffer = new float[region.GetNumberOfPixels()];
-
-    itk::ImageRegionConstIterator< ImageType > it( image, region );
-    float* buffer_p = buffer;
-    for ( ;!it.IsAtEnd(); ++it, ++buffer_p ){
-        *buffer_p = it.Value();
-    }
+    std::copy_n(image->GetBufferPointer(), region.GetNumberOfPixels(), buffer);
     return createNumpyArrayFStyle({shape[0], shape[1], shape[2]}, buffer);
 }
 
-ImagePointer KvlImage::numpy_to_image(const py::array_t<float> &buffer) {
-    // Determine the size of the image to be created
-    typedef typename ImageType::SizeType  SizeType;
-    SizeType  imageSize;
+ImagePointer KvlImage::numpy_to_image(const ImageBuffer &buffer) {
+    if ( buffer.ndim() < 3 ) {
+        itkGenericExceptionMacro( "image buffer must have at least three dimensions" );
+    }
+
+    ImageType::SizeType  imageSize;
     for ( int i = 0; i < 3; i++ ) {
         imageSize[ i ] = buffer.shape( i );
     }
 
-    // Construct an ITK image
     ImagePointer image = ImageType::New();
     image->SetRegions( imageSize );
     image->Allocate();
-
-    // Loop over all voxels and copy contents
-    itk::ImageRegionIterator< ImageType >  it( image, image->GetBufferedRegion() );
-    const float *bufferPointer = buffer.data(0);
-    for ( ;!it.IsAtEnd(); ++it, ++bufferPointer ) {
-        it.Value() = *bufferPointer;
-    }
+    std::copy_n(buffer.data(), image->GetBufferedRegion().GetNumberOfPixels(), image->GetBufferPointer());
     return image;
 }
 
 KvlImage::KvlImage(const std::string &imageFileName) {
-    load_mgh_factory();
+    m_image = itk::ReadImage<ImageType>(imageFileName);
 
-    // Read the image
-    kvl::CroppedImageReader::Pointer reader = kvl::CroppedImageReader::New();
-    reader->Read( imageFileName.c_str() );
-
-    // Convert the image to float
-    typedef itk::CastImageFilter< kvl::CroppedImageReader::ImageType, ImageType > CasterType;
-    CasterType::Pointer  caster = CasterType::New();
-    caster->SetInput( reader->GetImage() );
-    caster->Update();
-
-    // Store the image and transform in persistent memory
-    m_image = caster->GetOutput();
-    m_transform = TransformType::New();
-    reader->GetWorldToImageTransform()->GetInverse( m_transform );
-    std::cout << "Read image: " << imageFileName << std::endl;
+    m_transform = ImageToWorldTransform(m_image);
 }
 
-KvlImage::KvlImage(const std::string &imageFileName, const std::string &boundingFileName):
-        m_non_cropped_image_size(3), m_crop_slices(3) {
-    load_mgh_factory();
+KvlImage::KvlImage(const std::string &imageFileName, const std::string &boundingFileName) {
+    ImagePointer image = itk::ReadImage<ImageType>(imageFileName);
 
-    // Read the image
-    kvl::CroppedImageReader::Pointer reader = kvl::CroppedImageReader::New();
-    reader->SetExtraFraction(0.0);
-    reader->Read(imageFileName.c_str(), boundingFileName.c_str());
+    auto boundingReader = itk::ImageFileReader<ImageType>::New();
+    boundingReader->SetFileName( boundingFileName );
+    boundingReader->UpdateOutputInformation();
+    const ImageType *bounding = boundingReader->GetOutput();
+    const auto boundingSize = bounding->GetLargestPossibleRegion().GetSize();
 
-    // Convert the image to float
-    typedef itk::Image<float, 3> ImageType;
-    typedef itk::CastImageFilter<kvl::CroppedImageReader::ImageType, ImageType> CasterType;
-    CasterType::Pointer caster = CasterType::New();
-    caster->SetInput(reader->GetImage());
-    caster->Update();
+    // The bounding image's voxel grid mapped into the voxel grid of the image
+    TransformPointer  worldToImage = TransformType::New();
+    ImageToWorldTransform(image)->GetInverse( worldToImage );
+    m_transform = ImageToWorldTransform(bounding);
+    m_transform->Compose( worldToImage );
 
-    // Store the image and transform in persistent memory
-    m_image = caster->GetOutput();
-    m_transform = reader->GetTransform()->Clone();
-
-    for ( int index = 0; index < 3; index++ ) {
-        int start = reader->GetOriginalImageRegion().GetIndex(index) - reader->GetCroppedImageRegion().GetIndex(index);
-        int stop = start + reader->GetCroppedImageRegion().GetSize(index);
-        m_crop_slices[index] = py::slice(start, stop, 1);
-        m_non_cropped_image_size[index] = reader->GetOriginalImageOriginalRegion().GetSize(index);
+    // Crop the image to the bounding box of the mapped corners of the bounding image
+    double  minimum[ 3 ];
+    double  maximum[ 3 ];
+    std::fill_n( minimum, 3, std::numeric_limits<double>::max() );
+    std::fill_n( maximum, 3, std::numeric_limits<double>::lowest() );
+    for ( int corner = 0; corner < 8; corner++ ) {
+        TransformType::InputPointType  point;
+        for ( int i = 0; i < 3; i++ ) {
+            point[ i ] = ( corner >> i & 1 ) ? boundingSize[ i ] - 1 : 0;
+        }
+        const auto mapped = m_transform->TransformPoint( point );
+        for ( int i = 0; i < 3; i++ ) {
+            minimum[ i ] = std::min( minimum[ i ], mapped[ i ] );
+            maximum[ i ] = std::max( maximum[ i ], mapped[ i ] );
+        }
     }
-    std::cout << "Read image: " << imageFileName << " cropped by " << boundingFileName << std::endl;
+
+    ImageType::RegionType  region;
+    TransformType::OutputVectorType  translation;
+    for ( int i = 0; i < 3; i++ ) {
+        const int  start = std::max( static_cast< int >( minimum[ i ] ), 0 );
+        const int  last = std::min( static_cast< long >( maximum[ i ] + 1 ),
+                                    static_cast< long >( image->GetBufferedRegion().GetSize()[ i ] ) - 1 );
+        region.SetIndex( i, start );
+        region.SetSize( i, last - start + 1 );
+        translation[ i ] = -start;
+        m_crop_slices.push_back( { start, last + 1 } );
+    }
+
+    auto cropper = itk::RegionOfInterestImageFilter<ImageType, ImageType>::New();
+    cropper->SetInput( image );
+    cropper->SetRegionOfInterest( region );
+    cropper->Update();
+    m_image = cropper->GetOutput();
+    m_transform->Translate( translation );
 }
 
-KvlImage::KvlImage(const py::array_t<float> &buffer) {
+KvlImage::KvlImage(const ImageBuffer &buffer) {
     m_image = numpy_to_image(buffer);
     m_transform = TransformType::New();
 }
 
-std::vector<int> KvlImage::GetNonCroppedImageSize() {
-    return m_non_cropped_image_size;
+nb::tuple KvlImage::GetCropSlices() const {
+    nb::list slices;
+    for (const auto &range : m_crop_slices) {
+        slices.append(nb::slice(nb::int_(range[0]), nb::int_(range[1]), nb::int_(1)));
+    }
+    return nb::tuple(slices);
 }
 
-py::tuple KvlImage::GetCropSlices() {
-    return m_crop_slices;
+KvlTransform KvlImage::GetTransform() const {
+    return KvlTransform(m_transform);
 }
 
-std::unique_ptr<KvlTransform> KvlImage::GetTransform() {
-    return std::unique_ptr<KvlTransform>(new KvlTransform(m_transform));
-}
-
-py::array_t<float> KvlImage::GetImageBuffer() {
+NumpyArray<float> KvlImage::GetImageBuffer() const {
     return image_to_numpy(m_image);
 }
 
-void KvlImage::Write(std::string fileName, KvlTransform &transform) {
-
-    // If transform is given, retrieve and apply it
-    ImagePointer image = m_image;
-    if ( true )
+void KvlImage::Write(const std::string &fileName, const KvlTransform &transform) const {
+    ImageType::PointType   origin;
+    ImageType::SpacingType  spacing;
+    ImageType::DirectionType  direction;
+    const auto matrix = transform.m_transform->GetMatrix();
+    for ( int i = 0; i < 3; i++ )
     {
-        // In order not to modify the original image, we create a new one. The proper way of doing this
-        // would be to only copy the header information and of course not the pixel intensities, but I'm
-        // too lazy now to figure out how to do it in ITK
-        typedef itk::CastImageFilter< ImageType, ImageType >  CasterType;
-        CasterType::Pointer  caster = CasterType::New();
-        caster->SetInput( m_image );
-        caster->Update();
-        image = caster->GetOutput();
+        origin[ i ] = transform.m_transform->GetOffset()[ i ];
 
-
-        // Apply the transform
-        ImageType::PointType   newOrigin;
-        ImageType::SpacingType  newSpacing;
-        ImageType::DirectionType  newDirection;
-        for ( int i = 0; i < 3; i++ )
+        // For every column, determine norm (which will be voxel spacing), and normalize direction
+        double  normOfColumn = 0.0;
+        for ( int j = 0; j < 3; j++ )
         {
-            // Offset part
-            newOrigin[ i ] = transform.m_transform->GetOffset()[ i ];
-
-            // For every column, determine norm (which will be voxel spacing), and normalize direction
-            double  normOfColumn = 0.0;
-            for ( int j = 0; j < 3; j++ )
-            {
-                normOfColumn += pow( transform.m_transform->GetMatrix()[ j ][ i ], 2 );
-            }
-            normOfColumn = sqrt( normOfColumn );
-            newSpacing[ i ] = normOfColumn;
-            for ( int j = 0; j < 3; j++ )
-            {
-                newDirection[ j ][ i ] = transform.m_transform->GetMatrix()[ j ][ i ] / normOfColumn;
-            }
+            normOfColumn += matrix[ j ][ i ] * matrix[ j ][ i ];
         }
-        image->SetOrigin( newOrigin );
-        image->SetSpacing( newSpacing );
-        image->SetDirection( newDirection );
+        normOfColumn = sqrt( normOfColumn );
+        spacing[ i ] = normOfColumn;
+        for ( int j = 0; j < 3; j++ )
+        {
+            direction[ j ][ i ] = matrix[ j ][ i ] / normOfColumn;
+        }
+    }
 
-    } // End test if transform is given
-
-
-    // Write it out
-    typedef itk::ImageFileWriter< ImageType >  WriterType;
-    WriterType::Pointer  writer = WriterType::New();
-    writer->SetFileName( fileName.c_str() );
-    writer->SetInput( image );
-    writer->Update();
-    std::cout << "Wrote image and transform to file " << fileName << std::endl;
-
+    auto geometry = itk::ChangeInformationImageFilter<ImageType>::New();
+    geometry->SetInput( m_image );
+    geometry->SetOutputOrigin( origin );
+    geometry->SetOutputSpacing( spacing );
+    geometry->SetOutputDirection( direction );
+    geometry->ChangeOriginOn();
+    geometry->ChangeSpacingOn();
+    geometry->ChangeDirectionOn();
+    itk::WriteImage( geometry->GetOutput(), fileName );
 }
 
-void KvlImage::WriteImage(std::string fileName) {
-
-    // If transform is given, retrieve and apply it
-    ImagePointer image = m_image;
-
-    // Write it out
-    typedef itk::ImageFileWriter< ImageType >  WriterType;
-    WriterType::Pointer  writer = WriterType::New();
-    writer->SetFileName( fileName.c_str() );
-    writer->SetInput( image );
-    writer->Update();
-    std::cout << "Wrote image to file " << fileName << std::endl;
-
-}
-
-py::array_t<float> KvlImage::smoothImageBuffer(const py::array_t<float>& imageBuffer, std::vector<double> sigmas)
+NumpyArray<float> KvlImage::smoothImageBuffer(const ImageBuffer &imageBuffer, const std::vector<double> &sigmas)
 {
-    ImagePointer image = numpy_to_image(imageBuffer);
-
-    // Do the actual work in ITK
-    typedef itk::Image< float, 3 >  InternalImageType;
-    typedef itk::CastImageFilter< ImageType, InternalImageType >   CasterType;
-    typedef itk::DiscreteGaussianImageFilter< InternalImageType, InternalImageType >  SmootherType;
-    typedef itk::CastImageFilter< InternalImageType, ImageType >  BackCasterType;
-
-    typename CasterType::Pointer caster = CasterType::New();
-    caster->SetInput( image );
-    SmootherType::Pointer smoother = SmootherType::New();
-    smoother->SetInput( caster->GetOutput() );
+    auto smoother = itk::DiscreteGaussianImageFilter<ImageType, ImageType>::New();
+    smoother->SetInput( numpy_to_image(imageBuffer) );
     smoother->SetMaximumError( 0.1 );
     smoother->SetUseImageSpacingOff();
     double  variances[ 3 ];
@@ -214,10 +171,6 @@ py::array_t<float> KvlImage::smoothImageBuffer(const py::array_t<float>& imageBu
         variances[ i ] = sigmas[ i ] * sigmas[ i ];
     }
     smoother->SetVariance( variances );
-    typename BackCasterType::Pointer  backCaster = BackCasterType::New();
-    backCaster->SetInput( smoother->GetOutput() );
-    backCaster->Update();
-    auto smoothedImage = backCaster->GetOutput();
-
-    return image_to_numpy(smoothedImage);
+    smoother->Update();
+    return image_to_numpy(smoother->GetOutput());
 }

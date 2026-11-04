@@ -56,23 +56,12 @@ compile_commands.json
 *.bak
 *.swp
 
-# vcpkg
-vcpkg_installed/
-
 # Debug information files
 *.dwo
 
 # Test output & cache
 Testing/
 .cache/
-
-# CUDA intermediate files
-*.i
-*.ii
-*.gpu
-*.ptx
-*.cubin
-*.fatbin
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

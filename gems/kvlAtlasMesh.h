@@ -4,11 +4,7 @@
 
 #include "itkMesh.h"
 
-#ifndef USE_DYNAMIC_MESH
-  #include "itkDefaultStaticMeshTraits.h"
-#else
-  #include "itkDefaultDynamicMeshTraits.h"
-#endif  
+#include "itkDefaultStaticMeshTraits.h"
 #include "itkVector.h"
 
 
@@ -52,24 +48,14 @@ struct PointParameters
 
 
 // Some typedefs
-#ifndef USE_DYNAMIC_MESH
   typedef itk::DefaultStaticMeshTraits< PointParameters, 3, 3, 
                                         double, double, ReferenceTetrahedronInfo >  AtlasMeshTraits;
-#else
-  typedef itk::DefaultDynamicMeshTraits< PointParameters, 3, 3, 
-                                        double, double, ReferenceTetrahedronInfo >  AtlasMeshTraits;
-#endif
 
 typedef itk::Mesh< PointParameters, 3, AtlasMeshTraits >  AtlasMesh;
 
 typedef itk::Vector< double, 3 >  AtlasPositionGradientType;
-#ifndef USE_DYNAMIC_MESH
   typedef itk::VectorContainer< AtlasMesh::PointIdentifier, AtlasPositionGradientType > 
                                                                   AtlasPositionGradientContainerType;
-#else
-  typedef itk::MapContainer< AtlasMesh::PointIdentifier, AtlasPositionGradientType > 
-                                                                  AtlasPositionGradientContainerType;
-#endif
 struct Curvature
   {
   float  m_Curvature_dxdx;
@@ -109,11 +95,7 @@ struct Curvature
 
   };
 
-#ifndef USE_DYNAMIC_MESH
   typedef itk::VectorContainer< AtlasMesh::PointIdentifier, Curvature >   AtlasPositionCurvatureContainerType;
-#else  
-  typedef itk::MapContainer< AtlasMesh::PointIdentifier, Curvature >   AtlasPositionCurvatureContainerType;
-#endif
   
 } // end namespace kvl
 

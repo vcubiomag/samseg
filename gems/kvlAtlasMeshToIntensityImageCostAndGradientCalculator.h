@@ -1,7 +1,7 @@
 #ifndef __kvlAtlasMeshToIntensityImageCostAndGradientCalculator_h
 #define __kvlAtlasMeshToIntensityImageCostAndGradientCalculator_h
 
-#include "kvlAtlasMeshToIntensityImageCostAndGradientCalculatorBase.h"
+#include "kvlAtlasMeshPositionCostAndGradientCalculator.h"
 #include "itkImage.h"
 #include "kvlGMMLikelihoodImageFilter.h"
 
@@ -11,21 +11,14 @@ namespace kvl
 
 
 class AtlasMeshToIntensityImageCostAndGradientCalculator:
-        public AtlasMeshToIntensityImageCostAndGradientCalculatorBase
+        public AtlasMeshPositionCostAndGradientCalculator
 {
 public :
   
-#ifdef GEMS_DEBUG_RASTERIZE_VOXEL_COUNT
-  int m_tetrahedronCnt;
-  int m_zeroVoxel_tetrahedronCnt;
-
-  int m_totalVoxel;
-  int m_totalVoxelInTetrahedron;
-#endif
     
   /** Standard class typedefs */
   typedef AtlasMeshToIntensityImageCostAndGradientCalculator  Self;
-  typedef AtlasMeshToIntensityImageCostAndGradientCalculatorBase Superclass;
+  typedef AtlasMeshPositionCostAndGradientCalculator Superclass;
   typedef itk::SmartPointer< Self >  Pointer;
   typedef itk::SmartPointer< const Self >  ConstPointer;
 
@@ -33,10 +26,16 @@ public :
   itkNewMacro( Self );
 
   /** Run-time type information (and related methods). */
-  itkTypeMacro( AtlasMeshToIntensityImageCostAndGradientCalculator, kvlAtlasMeshToIntensityImageCostAndGradientCalculatorBase );
+  itkTypeMacro( AtlasMeshToIntensityImageCostAndGradientCalculator, AtlasMeshPositionCostAndGradientCalculator );
 
   /** Some typedefs */
   typedef itk::Image< float, 3 >  ImageType;
+
+  /** */
+  void SetImages( const std::vector< ImageType::ConstPointer >& images );
+
+  /** */
+  void Rasterize( const AtlasMesh* mesh ) override;
 
   /** */
   void SetParameters( const std::vector< vnl_vector< double > >& means, 
@@ -68,7 +67,8 @@ private:
   void operator=(const Self&); //purposely not implemented
   
   //
-  typedef GMMLikelihoodImageFilter< ImageType >  gmmLikelihoodFilterType;
+  typedef GMMLikelihoodImageFilter< ImageType >  LikelihoodFilterType;
+  LikelihoodFilterType::Pointer  m_LikelihoodFilter;
   
 };
 

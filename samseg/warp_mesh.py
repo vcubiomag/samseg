@@ -1,6 +1,6 @@
-import scipy
+import scipy.ndimage
 import numpy as np
-from samseg.gems import KvlMeshCollection, KvlTransform, KvlOptimizer, KvlCostAndGradientCalculator, KvlImage
+from samseg.gems import KvlMeshCollection, KvlTransform, KvlOptimizer, KvlCostAndGradientCalculator
 
 
 def kvlWarpMesh(sourceMeshCollectionFileName, sourceDeformation, targetMeshCollectionFileName):
@@ -28,14 +28,7 @@ def kvlWarpMesh(sourceMeshCollectionFileName, sourceDeformation, targetMeshColle
     
     # In the special case of identical mesh connectivity, no need to do any optimization
     if targetNumberOfNodes == sourceNumberOfNodes:
-        if False:
-            deltaReferencePosition = sourceReferencePosition - targetReferencePosition
-            divergence = np.max(np.absolute(deltaReferencePosition))
-            if divergence < 1e-2:
-                # The reference meshes seem to be the same - therefore simply copy the deformation
-                return sourceDeformation, 0.0, 0.0
-        else:
-            return sourceReferencePosition + sourceDeformation - targetReferencePosition, 0.0, 0.0
+        return sourceReferencePosition + sourceDeformation - targetReferencePosition, 0.0, 0.0
           
           
     imageSize = [int(1 + dim) for dim in np.max(sourceReferencePosition, axis=0)]
@@ -47,7 +40,7 @@ def kvlWarpMesh(sourceMeshCollectionFileName, sourceDeformation, targetMeshColle
         minDeformation = np.min(deformation)
         deltaDeformation = maxDeformation - minDeformation
         sourceReferenceMesh.alphas = (deformation - minDeformation) / deltaDeformation
-        tmp = sourceReferenceMesh.rasterize_warp(imageSize, -1)
+        tmp = sourceReferenceMesh.rasterize(imageSize, -1)
         # Unvisited voxels are marked by zeroes in all three coordinates - except possibly for the origin
         # which has all three coordinates zero as its natural state
         validMask = np.absolute(tmp)
@@ -59,7 +52,7 @@ def kvlWarpMesh(sourceMeshCollectionFileName, sourceDeformation, targetMeshColle
         # We can resolve both issues by giving to each non-visited voxel the deformation field value of the closest voxel
         # that has been visited, augmented by knowledge that certain deformation components of voxels on the image grid
         # boundaries are zero by theory (sliding boundary conditions)
-        closestIndices = scipy.ndimage.morphology.distance_transform_edt(
+        closestIndices = scipy.ndimage.distance_transform_edt(
             validMask == 0, return_indices=True, return_distances=False)
         denseDeformation = denseDeformation[closestIndices[0], closestIndices[1], closestIndices[2]]
 
@@ -87,12 +80,9 @@ def kvlWarpMesh(sourceMeshCollectionFileName, sourceDeformation, targetMeshColle
     desiredTargetNodePosition = np.transpose(desiredTargetNodePosition)
 
     # Now deform the target mesh to try and bring the position of its mesh nodes close(r) to their target positions
-    image = KvlImage(np.zeros((10, 10, 10), dtype=np.single))
     transform = KvlTransform(np.diag([1.0] * 4))
-    calculator = KvlCostAndGradientCalculator('PointSet', [image], 'Sliding',
-                                                          transform, [], [], [], [],
-                                                          desiredTargetNodePosition
-                                                          )
+    calculator = KvlCostAndGradientCalculator('PointSet', [], 'Sliding', transform,
+                                              targetPoints=desiredTargetNodePosition)
     # Get an optimizer, and stick the cost function into it
     optimizerType = 'L-BFGS'
     maximalDeformationStopCriterion = 0.005
@@ -103,12 +93,10 @@ def kvlWarpMesh(sourceMeshCollectionFileName, sourceDeformation, targetMeshColle
         'LineSearchMaximalDeformationIntervalStopCriterion': lineSearchMaximalDeformationIntervalStopCriterion,
         'BFGS-MaximumMemoryLength': 12,
     })
-    numberOfIterations = 0
     while True:
-        minLogLikelihoodTimesPrior, maximalDeformation = optimizer.step_optimizer_warp()
+        minLogLikelihoodTimesPrior, maximalDeformation = optimizer.step_optimizer()
         if maximalDeformation == 0:
-            break;
-        numberOfIterations += 1
+            break
     targetNodePositions = targetReferenceMesh.points
     targetDeformation = targetNodePositions - targetReferencePosition
     targetDiscrepancy = targetNodePositions - desiredTargetNodePosition

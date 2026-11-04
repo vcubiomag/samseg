@@ -1,21 +1,17 @@
 #ifndef GEMS_PYKVLTRANSFORM_H
 #define GEMS_PYKVLTRANSFORM_H
 
-#include <pybind11/pybind11.h>
-#include <pybind11/numpy.h>
-namespace py = pybind11;
+#include "itkAffineTransform.h"
+#include "pyKvlNumpy.h"
 
-#include "kvlCroppedImageReader.h"
-
-typedef kvl::CroppedImageReader::TransformType TransformType;
+typedef itk::AffineTransform< double, 3 > TransformType;
 typedef TransformType::Pointer TransformPointer;
-
 
 class KvlTransform {
 public:
     // Python accessible
-    KvlTransform(const py::array_t<double> &transformMatrix);
-    py::array_t<double> AsNumpyArray() const;
+    KvlTransform(const nb::ndarray<const double, nb::shape<4, 4>, nb::f_contig> &transformMatrix);
+    NumpyArray<double> AsNumpyArray() const;
 
     // C++ use only
     TransformPointer m_transform;

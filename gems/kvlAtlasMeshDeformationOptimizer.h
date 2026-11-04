@@ -8,10 +8,6 @@
 namespace kvl
 {
 
-// Events generated
-itkEventMacro( DeformationStartEvent, itk::UserEvent );
-itkEventMacro( DeformationIterationEvent, itk::UserEvent );
-itkEventMacro( DeformationEndEvent, itk::UserEvent );
 
 
 /**
@@ -113,22 +109,11 @@ public :
   double  GetMaximalDeformationStopCriterion() const
     { return m_MaximalDeformationStopCriterion; }
 
-  //
-  unsigned int  GetIterationEventResolution() const
-    { return m_IterationEventResolution; }
-    
-  //
-  void SetIterationEventResolution( unsigned int  iterationEventResolution )
-    { m_IterationEventResolution = iterationEventResolution; }
- 
   /** */
   double GetMinLogLikelihoodTimesPrior() const
     {
     return m_Cost;  
     }
-  
-  /** */
-  bool Go();
   
   /** */
   double Step();
@@ -229,7 +214,6 @@ private:
   //
   int  m_IterationNumber;
   int  m_MaximumNumberOfIterations;
-  int  m_IterationEventResolution;
   bool  m_Initialized;
 
 

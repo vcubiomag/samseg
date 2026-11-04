@@ -1,54 +1,59 @@
-[build-system]
-requires = ["scikit-build-core>=0.10", "pybind11"]
-build-backend = "scikit_build_core.build"
-
 [project]
 name = "samseg"
 dynamic = ["version"]
 description = "Sequence-Adaptive Multimodal SEGmentation (SAMSEG)"
-readme = "README.md"
-license = {text = "MIT"}
-requires-python = ">=3.9"
+license = { text = "MIT" }
+requires-python = ">=3.11"
 authors = [
-    {name = "Koen Van Leemput"},
-    {name = "Oula Puonti"},
-    {name = "Juan Eugenio Iglesias"},
-    {name = "Stefano Cerri"},
+    { name = "Koen Van Leemput" },
+    { name = "Oula Puonti" },
+    { name = "Juan Eugenio Iglesias" },
+    { name = "Stefano Cerri" },
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
-dependencies = [
-    "surfa @git+https://github.com/freesurfer/surfa.git@master",
-    "scikit-learn",
-    "numpy",
-    "numba",
-]
-
-[tool.scikit-build]
-wheel.exclude = ["samseg/gems/_cxx"]
-
-[project.optional-dependencies]
-test = ["pytest", "tensorflow"]
-
-[project.scripts]
-run_samseg = "samseg.cli.run_samseg:main"
-computeTissueConcentrations = "samseg.cli.computeTissueConcentrations:main"
-prepareAtlasDirectory = "samseg.cli.prepareAtlasDirectory:main"
-run_samseg_long = "samseg.cli.run_samseg_long:main"
-segment_subregions = "samseg.cli.segment_subregions:main"
-sbtiv = "samseg.cli.sbtiv:main"
-gems_compute_atlas_probs = "samseg.cli.gems_compute_atlas_probs:main"
-merge_add_mesh_alphas = "samseg.cli.merge_add_mesh_alphas:main"
+dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/freesurfer/samseg"
+
+[build-system]
+build-backend = "scikit_build_core.build"
+requires = ["scikit-build-core>=0.12.1,<0.13", "nanobind>=3.0,<4"]
+
+[tool.scikit-build]
+build-dir = "build/{wheel_tag}"
+wheel.exclude = ["samseg/gems/_cxx"]
 
 [tool.scikit-build.metadata.version]
 provider = "scikit_build_core.metadata.regex"
 input = "samseg/__init__.py"
 
-[tool.scikit-build.cmake.define]
-GEMS_BUILD_CUDA = {env = "GEMS_BUILD_CUDA", default = "OFF"}
+[tool.pixi.workspace]
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64", "win-64"]
+
+[tool.pixi.pypi-dependencies]
+samseg = { path = ".", editable = true }
+
+[tool.pixi.dependencies]
+python = ">=3.11,<3.15"
+numpy = ">=2"
+scipy = "*"
+cxx-compiler = "*"
+cmake = ">=3.24"
+ninja = "*"
+libitk-devel = ">=5.4.5,<5.5"
+
+[tool.pixi.feature.test.dependencies]
+pytest = "*"
+
+[tool.pixi.feature.test.tasks]
+test = "pytest tests --verbosity 1"
+
+[tool.pixi.environments]
+default = { solve-group = "default" }
+test = { features = ["test"], solve-group = "default" }

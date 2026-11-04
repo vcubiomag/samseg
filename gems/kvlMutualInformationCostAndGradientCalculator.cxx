@@ -234,7 +234,6 @@ MutualInformationCostAndGradientCalculator
     double  xGradientBasis = 0.0;
     double  yGradientBasis = 0.0;
     double  zGradientBasis = 0.0;
-#if 1    
     int classIdx = 0;
     for ( unsigned int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
       {
@@ -261,30 +260,6 @@ MutualInformationCostAndGradientCalculator
     xGradientBasis /= likelihood;
     yGradientBasis /= likelihood;
     zGradientBasis /= likelihood;
-#else
-    
-    for ( unsigned int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
-      {
-      //std::cout << "classNumber: " << classNumber << std::endl;  
-      //std::cout << "binNumber: " << binNumber << std::endl;  
-        
-      // Get the class-conditional likelihood of this class at the intensity of this pixel
-      const double classConditionalLikelihood = 
-                     m_Histogrammer->GetConditionalIntensityDistributions()[ classNumber ][ binNumber ];
-      //std::cout << "classConditionalLikelihood: " << classConditionalLikelihood << std::endl;  
-      const double  logClassConditionalLikelihood = log( classConditionalLikelihood + 1e-15 );               
-      //std::cout << "logClassConditionalLikelihood: " << logClassConditionalLikelihood << std::endl;  
-        
-      // Add contribution of the likelihood
-      //likelihood += classConditionalLikelihood * it.GetExtraLoadingInterpolatedValue( classNumber );
-      
-      //
-      xGradientBasis += logClassConditionalLikelihood * it.GetExtraLoadingNextRowAddition( classNumber );
-      yGradientBasis += logClassConditionalLikelihood * it.GetExtraLoadingNextColumnAddition( classNumber );
-      zGradientBasis += logClassConditionalLikelihood * it.GetExtraLoadingNextSliceAddition( classNumber );
-      } // End loop over all classes
-
-#endif    
     
     //
     xGradientBasis /= m_NumberOfVoxels;

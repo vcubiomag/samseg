@@ -4,11 +4,7 @@
 #include "kvlAtlasMeshRasterizor.h"
 #include "itkAffineTransform.h"
 
-#define KVL_ENABLE_TIME_PROBE 0
 
-#if KVL_ENABLE_TIME_PROBE
-  #include "itkTimeProbe.h"
-#endif
 
 
 namespace kvl
@@ -76,7 +72,7 @@ public :
   void Rasterize( const AtlasMesh* mesh ) override;
 
   /**  Boundary conditions applied to gradient */
-  enum BoundaryConditionType { NONE, SLIDING, AFFINE, TRANSLATION };
+  enum BoundaryConditionType { NONE, SLIDING, AFFINE };
   void  SetBoundaryCondition( const BoundaryConditionType&  boundaryCondition )
     {
     m_BoundaryCondition = boundaryCondition;  
@@ -85,43 +81,8 @@ public :
   const BoundaryConditionType&  GetBoundaryCondition() const
     {
     return m_BoundaryCondition;  
-    }  
-  
-  // for AtlasMeshToWishartGaussMixtureCostAndGradientCalculator
-  virtual void SetDiffusionParameters( const int numberOfContrasts,
-                                       const std::vector< double >&  wmmMixtureWeights,
-                                       const std::vector< int >&  numberOfWishartsPerClass,
-                                       const double& voxratio,
-                                       const std::vector< double >& degreesOfFreedom,
-                                       const std::vector< vnl_matrix< double > >& scaleMatrices )
-  {
-  }
+    }
 
-  // for AtlasMeshToFrobeniusGaussMixtureCostAndGradientCalculator
-  virtual void SetDiffusionParameters( const int numberOfContrasts,
-                                       const std::vector< double >&  frobMixtureWeights,
-                                       const std::vector< int >&  numberOfFrobeniusPerClass,
-                                       const double& voxratio,
-                                       const std::vector< double >& frobVariance,
-                                       const std::vector< vnl_vector< double > >& frobMeans )
-  {
-  }
-
-  // for AtlasMeshToDSWbetaGaussMixtureCostAndGradientCalculator
-  virtual void SetDiffusionParameters( const int numberOfContrasts,
-                                       const std::vector< double >&  DSWbetaMixtureWeights,
-                                       const std::vector< int >&  numberOfDSWbetaePerClass,
-                                       const double& voxratio,
-                                       const std::vector< double >& DSWbetaAlpha,
-                                       const std::vector< vnl_vector< double > >& DSWbetaMeans,
-                                       const std::vector< double >& DSWbetaBeta,
-                                       const std::vector< double >& DSWbetaConcentration,
-                                       const std::vector< double >& logKummerSamples,
-                                       const double& logKummerIncrement )
-  {
-  }
-
-  
 protected:
   AtlasMeshPositionCostAndGradientCalculator();
   virtual ~AtlasMeshPositionCostAndGradientCalculator();
@@ -170,7 +131,6 @@ protected:
   void ImposeAffineBoundaryConditions( const AtlasMesh* mesh );
  
   //
-  void ImposeTranslationBoundaryConditions( const AtlasMesh* mesh );
   
   // 
   void ImposeBoundaryCondition( const AtlasMesh* mesh );
@@ -198,13 +158,6 @@ private:
   std::vector< AtlasPositionGradientThreadAccumContainerType::Pointer >  m_ThreadSpecificPositionGradients;
   std::vector< ThreadAccumDataType >  m_ThreadSpecificMinLogLikelihoodTimesPriors;
 
-#if KVL_ENABLE_TIME_PROBE  
-  //
-  std::vector< itk::TimeProbe >  m_ThreadSpecificDataTermRasterizationTimers;
-  std::vector< itk::TimeProbe >  m_ThreadSpecificPriorTermRasterizationTimers;
-  std::vector< itk::TimeProbe >  m_ThreadSpecificOtherRasterizationTimers;
-
-#endif  
   
 };
 

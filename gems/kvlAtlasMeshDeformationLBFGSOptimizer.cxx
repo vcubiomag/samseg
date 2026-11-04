@@ -1,10 +1,6 @@
 #include "kvlAtlasMeshDeformationLBFGSOptimizer.h"
 
-#define KVL_ENABLE_TIME_PROBE3 0
 
-#if KVL_ENABLE_TIME_PROBE3
-  #include "itkTimeProbe.h"
-#endif
 
 
 namespace kvl
@@ -99,10 +95,6 @@ AtlasMeshDeformationLBFGSOptimizer
   //       gamma for each new iteration, determined with some prescribed recipe
   
   
-#if KVL_ENABLE_TIME_PROBE3  
-  itk::TimeProbe clock;
-  clock.Start();
-#endif
   
   
   // 
@@ -206,12 +198,6 @@ AtlasMeshDeformationLBFGSOptimizer
                                                       = this->ScaleDeformation( r, -1.0 );
 
                                                       
-#if KVL_ENABLE_TIME_PROBE3     
-  clock.Stop();
-  std::cout << "  --- Time taken by determining search direction: " << clock.GetMean() << std::endl;
-  clock.Reset();
-  clock.Start();
-#endif 
                                                 
                                                       
                                                       
@@ -246,10 +232,6 @@ AtlasMeshDeformationLBFGSOptimizer
   
   //std::cout << "m_Cost: " << m_Cost << std::endl;
 
-#if KVL_ENABLE_TIME_PROBE3     
-  clock.Stop();
-  std::cout << "  --- Time taken by line search: " << clock.GetMean() << std::endl;
-#endif 
   
 
   // Some book keeping

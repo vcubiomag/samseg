@@ -1,183 +1,141 @@
-#include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/map.h>
+#include <nanobind/stl/pair.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
+#include "itkAffineTransform.h"
+#include "itkMultiThreaderBase.h"
+#include "itkVersorRigid3DTransform.h"
 #include "pyKvlCalculator.h"
 #include "pyKvlImage.h"
 #include "pyKvlMesh.h"
 #include "pyKvlOptimizer.h"
 #include "pyKvlTransform.h"
-#include "pyKvlRigidRegistration.h"
-#include "pyKvlAffineRegistration.h"
-
-namespace py = pybind11;
+#include "pyKvlRegistration.h"
 
 void setGlobalDefaultNumberOfThreads(int maximumNumberOfThreads){
-#if ITK_VERSION_MAJOR >= 5
     itk::MultiThreaderBase::SetGlobalDefaultNumberOfThreads( maximumNumberOfThreads );
-#else
-    itk::MultiThreader::SetGlobalDefaultNumberOfThreads( maximumNumberOfThreads );
-#endif
 }
 
-PYBIND11_MODULE(gemsbindings, m) {
-    py::class_<KvlImage>(m, "KvlImage")
-            .def(py::init<const std::string &>())
-            .def(py::init<const py::array_t<float> &>())
-            .def(py::init<const std::string &, const std::string &>())
-            .def_property_readonly("transform_matrix", &KvlImage::GetTransform)
-            .def_property_readonly("non_cropped_image_size", &KvlImage::GetNonCroppedImageSize)
-            .def_property_readonly("crop_slices", &KvlImage::GetCropSlices)
+NB_MODULE(gemsbindings, m) {
+    // nanobind aborts the process on exception types that no translator recognizes.
+    nb::register_exception_translator([](const std::exception_ptr &exception, void *) {
+        try {
+            std::rethrow_exception(exception);
+        } catch (const itk::ExceptionObject &error) {
+            PyErr_SetString(PyExc_RuntimeError, error.what());
+        }
+    });
+
+    // Property getters default to reference_internal, which ndarray refuses when it already owns its data.
+    nb::class_<KvlTransform>(m, "KvlTransform")
+            .def(nb::init<const nb::ndarray<const double, nb::shape<4, 4>, nb::f_contig> &>())
+            .def_prop_ro("as_numpy_array", &KvlTransform::AsNumpyArray, nb::rv_policy::automatic)
+            ;
+
+    nb::class_<KvlImage>(m, "KvlImage")
+            .def(nb::init<const std::string &>())
+            .def(nb::init<const ImageBuffer &>())
+            .def(nb::init<const std::string &, const std::string &>())
+            .def_prop_ro("transform_matrix", &KvlImage::GetTransform)
+            .def_prop_ro("crop_slices", &KvlImage::GetCropSlices)
             .def("getImageBuffer", &KvlImage::GetImageBuffer)
             .def("write", &KvlImage::Write)
-            .def("writeimage", &KvlImage::WriteImage)
             .def_static("smooth_image_buffer", &KvlImage::smoothImageBuffer)
             ;
 
-    py::class_<KvlTransform>(m, "KvlTransform")
-            .def(py::init<const py::array_t<double> &>())
-            .def_property_readonly("as_numpy_array", &KvlTransform::AsNumpyArray)
+    nb::class_<KvlMesh>(m, "KvlMesh")
+            .def_prop_rw("points", &KvlMesh::GetPointSet, &KvlMesh::SetPointSet, nb::for_getter(nb::rv_policy::automatic))
+            .def_prop_rw("alphas", &KvlMesh::GetAlphas, &KvlMesh::SetAlphas, nb::for_getter(nb::rv_policy::automatic))
+            .def("scale", &KvlMesh::Scale)
+            .def("rasterize_values", &KvlMesh::RasterizeValues, nb::arg("shape"), nb::arg("values"))
+            .def("rasterize", &KvlMesh::RasterizeMesh, nb::arg("shape"), nb::arg("classNumber") = -1)
+            // Writes the boundary nodes it adds back into the caller's mask, so it can't work on a converted copy
+            .def("get_submesh", &KvlMesh::GetSubmesh, nb::arg("mask").noconvert(), nb::rv_policy::take_ownership)
+            // Aliases to help with profiling
+            .def("rasterize_atlas", &KvlMesh::RasterizeMesh, nb::arg("shape"), nb::arg("classNumber") = -1)
+            .def("rasterize_1a", &KvlMesh::RasterizeMesh, nb::arg("shape"), nb::arg("classNumber") = -1)
+            .def("rasterize_1b", &KvlMesh::RasterizeMesh, nb::arg("shape"), nb::arg("classNumber") = -1)
             ;
 
-    py::class_<KvlCostAndGradientCalculator>(m, "KvlCostAndGradientCalculator")
-            .def(py::init<const std::string &,
-                const std::vector<KvlImage> &,
+    nb::class_<KvlMeshCollection>(m, "KvlMeshCollection")
+            .def(nb::init<>())
+            .def_prop_rw("k", &KvlMeshCollection::GetK, &KvlMeshCollection::SetK)
+            .def_prop_ro("reference_mesh", &KvlMeshCollection::GetReferenceMesh, nb::rv_policy::take_ownership)
+            .def("read", &KvlMeshCollection::Read)
+            .def("transform", &KvlMeshCollection::Transform)
+            .def("write", &KvlMeshCollection::Write)
+            ;
+
+    nb::class_<KvlCostAndGradientCalculator>(m, "KvlCostAndGradientCalculator")
+            .def(nb::init<const std::string &,
+                const std::vector<KvlImage *> &,
                 const std::string &,
-                const KvlTransform &,
-                const py::array_t<double> &,
-                const py::array_t<double> &,
-                const py::array_t<float> &,
-                const py::array_t< int > &,
-                const py::array_t<double> &>(),
-                py::arg("typeName"),
-                py::arg("images"),
-                py::arg("boundaryCondition"),
-                py::arg("transform")=KvlTransform(nullptr),
-                py::arg("means")=py::array_t<double>(),
-                py::arg("variances")=py::array_t<double>(),
-                py::arg("mixtureWeights")=py::array_t<float>(),
-                py::arg("numberOfGaussiansPerClass")=py::array_t<int>(),
-                py::arg("targetPoints")=py::array_t<double>())
-            .def(py::init<KvlMeshCollection &,
-                const double &,
-                const double &,
-                const KvlTransform &>(),
-                py::arg("meshCollection"),
-                py::arg("K0"),
-                py::arg("K1"),
-                py::arg("transform"))
-            
-            // Set parameters for DTI calculators
-            .def("SetWishartParams", &KvlCostAndGradientCalculator::SetWishartParams)
-            .def("SetFrobeniusParams", &KvlCostAndGradientCalculator::SetFrobeniusParams)
-            .def("SetDSWparams", &KvlCostAndGradientCalculator::SetDSWparams)
-
+                const KvlTransform *,
+                const Matrix &,
+                const nb::ndarray<const double, nb::ndim<3>> &,
+                const nb::ndarray<const float, nb::ndim<1>> &,
+                const std::vector<int> &,
+                const Matrix &>(),
+                nb::arg("typeName"),
+                nb::arg("images"),
+                nb::arg("boundaryCondition"),
+                nb::arg("transform").none() = nb::none(),
+                nb::arg("means").none() = nb::none(),
+                nb::arg("variances").none() = nb::none(),
+                nb::arg("mixtureWeights").none() = nb::none(),
+                nb::arg("numberOfGaussiansPerClass") = std::vector<int>(),
+                nb::arg("targetPoints").none() = nb::none())
             .def("evaluate_mesh_position", &KvlCostAndGradientCalculator::EvaluateMeshPosition)
-            // Aliases to help with profiling
+            // Alias to help with profiling
             .def("evaluate_mesh_position_a", &KvlCostAndGradientCalculator::EvaluateMeshPosition)
-            .def("evaluate_mesh_position_b", &KvlCostAndGradientCalculator::EvaluateMeshPosition)
-            .def("evaluate_mesh_position_c", &KvlCostAndGradientCalculator::EvaluateMeshPosition)
             ;
 
-    py::class_<KvlOptimizer>(m, "KvlOptimizer")
-            .def(py::init<const std::string &, const KvlMesh&, const KvlCostAndGradientCalculator&, const std::map<std::string, double> &>())
+    nb::class_<KvlOptimizer>(m, "KvlOptimizer")
+            .def(nb::init<const std::string &, const KvlMesh &, const KvlCostAndGradientCalculator &, const std::map<std::string, double> &>())
             .def("step_optimizer", &KvlOptimizer::StepOptimizer)
-            // Aliases to help with profiling
-            .def("step_optimizer_warp", &KvlOptimizer::StepOptimizer)
+            // Alias to help with profiling
             .def("step_optimizer_atlas", &KvlOptimizer::StepOptimizer)
-            .def("step_optimizer_samseg", &KvlOptimizer::StepOptimizer)
             .def("update_calculator", &KvlOptimizer::UpdateCalculator)
             .def("update_mesh", &KvlOptimizer::UpdateMesh)
             ;
 
-    py::class_<KvlMesh>(m, "KvlMesh")
-            .def(py::init(), py::return_value_policy::take_ownership)
-            .def_property_readonly("point_count", &KvlMesh::PointCount, py::return_value_policy::take_ownership)
-            .def_property("points", &KvlMesh::GetPointSet, &KvlMesh::SetPointSet, py::return_value_policy::take_ownership)
-            .def_property("alphas", &KvlMesh::GetAlphas, &KvlMesh::SetAlphas, py::return_value_policy::take_ownership)
-            .def_property("can_moves", &KvlMesh::GetCanMoves, &KvlMesh::SetCanMoves, py::return_value_policy::take_ownership)
-            .def( "fit_alphas", &KvlMesh::FitAlphas, py::return_value_policy::take_ownership )
-            .def("draw_jacobian_determinant", &KvlMesh::DrawJacobianDeterminant, py::return_value_policy::take_ownership)
-            .def("scale", &KvlMesh::Scale, py::return_value_policy::take_ownership)
-            .def("rasterize_values", &KvlMesh::RasterizeValues, py::arg("shape"), py::arg("values"), py::return_value_policy::take_ownership)
-            .def("rasterize", &KvlMesh::RasterizeMesh, py::arg("shape"), py::arg("classNumber") = -1, py::return_value_policy::take_ownership)
-            .def("get_submesh", &KvlMesh::GetSubmesh, py::return_value_policy::take_ownership)
-            // Aliases to help with profiling
-            .def("rasterize_warp", &KvlMesh::RasterizeMesh, py::arg("shape"), py::arg("classNumber") = -1, py::return_value_policy::take_ownership)
-            .def("rasterize_atlas", &KvlMesh::RasterizeMesh, py::arg("shape"), py::arg("classNumber") = -1, py::return_value_policy::take_ownership)
-            .def("rasterize_1a", &KvlMesh::RasterizeMesh, py::arg("shape"), py::arg("classNumber") = -1, py::return_value_policy::take_ownership)
-            .def("rasterize_1b", &KvlMesh::RasterizeMesh, py::arg("shape"), py::arg("classNumber") = -1, py::return_value_policy::take_ownership)
-            .def("rasterize_2", &KvlMesh::RasterizeMesh, py::arg("shape"), py::arg("classNumber") = -1, py::return_value_policy::take_ownership)
-            .def("rasterize_3", &KvlMesh::RasterizeMesh, py::arg("shape"), py::arg("classNumber") = -1, py::return_value_policy::take_ownership)
+    using RigidRegistration = KvlRegistration<itk::VersorRigid3DTransform<double>>;
+    nb::class_<RigidRegistration>(m, "KvlRigidRegistration")
+            .def(nb::init<>())
+            .def("read_images", &RigidRegistration::ReadImages, nb::arg("fixedImageFileName"), nb::arg("movingImageFileName"))
+            .def("initialize_transform", &RigidRegistration::InitializeTransform)
+            .def("register", &RigidRegistration::Register)
+            .def("write_out_result", &RigidRegistration::WriteOutResults, nb::arg("outputFileName"))
+            .def("get_transformation_matrix", &RigidRegistration::GetFinalTransformation)
             ;
 
-    py::class_<KvlMeshCollection>(m, "KvlMeshCollection")
-            .def(py::init(), py::return_value_policy::take_ownership)
-            .def_property_readonly("mesh_count", &KvlMeshCollection::MeshCount, py::return_value_policy::take_ownership)
-            .def_property("k", &KvlMeshCollection::GetK, &KvlMeshCollection::SetK, py::return_value_policy::take_ownership)
-            .def_property_readonly("reference_mesh", &KvlMeshCollection::GetReferenceMesh, py::return_value_policy::take_ownership)
-            .def("get_mesh", &KvlMeshCollection::GetMesh, py::return_value_policy::take_ownership)
-            .def_property("reference_position", &KvlMeshCollection::GetReferencePosition, &KvlMeshCollection::SetReferencePosition, py::return_value_policy::take_ownership)
-            .def("set_positions", &KvlMeshCollection::SetPositions, py::return_value_policy::take_ownership)
-            .def("construct", &KvlMeshCollection::Construct, py::return_value_policy::take_ownership)
-            .def("read", &KvlMeshCollection::Read, py::return_value_policy::take_ownership)
-            .def("transform", &KvlMeshCollection::Transform, py::return_value_policy::take_ownership)
-            .def("smooth", &KvlMeshCollection::Smooth, py::return_value_policy::take_ownership)
-            .def("write", &KvlMeshCollection::Write, py::return_value_policy::take_ownership)
-            .def("generatefromsinglemesh", &KvlMeshCollection::GenerateFromSingleMesh, py::return_value_policy::take_ownership)
-            ;
-
-    py::class_<KvlRigidRegistration>(m,"KvlRigidRegistration")
-            .def(py::init<>())
-            .def(py::init<double,
+    using AffineRegistration = KvlRegistration<itk::AffineTransform<double, 3>>;
+    nb::class_<AffineRegistration>(m, "KvlAffineRegistration")
+            .def(nb::init<double,
                 int,
                 int,
-                const py::array_t<double> &,
+                const std::vector<double> &,
                 double,
-                const py::array_t<double> &,
+                const std::vector<double> &,
                 bool,
                 double,
-                std::string>(),
-                py::arg("translationScale"),
-                py::arg("numberOfIterations"),
-                py::arg("numberOfHistogramBins"),
-                py::arg("shrinkScales"),
-                py::arg("backgroundGrayLevel"),
-                py::arg("smoothingSigma"),
-                py::arg("useCenterOfMassInitialization"),
-                py::arg("samplingRate"),
-                py::arg("interpolator"))
-            .def("read_images", &KvlRigidRegistration::ReadImages, py::arg("fixedImageFileName"), py::arg("movingImageFileName"))
-            .def("initialize_transform", &KvlRigidRegistration::InitializeTransform)
-            .def("register", &KvlRigidRegistration::Register)
-            .def("write_out_result", &KvlRigidRegistration::WriteOutResults, py::arg("outputFileName"))
-            .def("get_transformation_matrix", &KvlRigidRegistration::GetFinalTransformation, py::return_value_policy::take_ownership)
+                const std::string &>(),
+                nb::arg("translationScale"),
+                nb::arg("numberOfIterations"),
+                nb::arg("numberOfHistogramBins"),
+                nb::arg("shrinkScales"),
+                nb::arg("backgroundGrayLevel"),
+                nb::arg("smoothingSigma"),
+                nb::arg("useCenterOfMassInitialization"),
+                nb::arg("samplingRate"),
+                nb::arg("interpolator"))
+            .def("read_images", &AffineRegistration::ReadImages, nb::arg("fixedImageFileName"), nb::arg("movingImageFileName"))
+            .def("initialize_transform", &AffineRegistration::InitializeTransform)
+            .def("register", &AffineRegistration::Register)
+            .def("write_out_result", &AffineRegistration::WriteOutResults, nb::arg("outputFileName"))
+            .def("get_transformation_matrix", &AffineRegistration::GetFinalTransformation)
             ;
 
-    py::class_<KvlAffineRegistration>(m,"KvlAffineRegistration")
-            .def(py::init<>())
-            .def(py::init<double,
-                int,
-                int,
-                const py::array_t<double> &,
-                double,
-                const py::array_t<double> &,
-                bool,
-                double,
-                std::string>(),
-                py::arg("translationScale"),
-                py::arg("numberOfIterations"),
-                py::arg("numberOfHistogramBins"),
-                py::arg("shrinkScales"),
-                py::arg("backgroundGrayLevel"),
-                py::arg("smoothingSigma"),
-                py::arg("useCenterOfMassInitialization"),
-                py::arg("samplingRate"),
-                py::arg("interpolator"))
-            .def("read_images", &KvlAffineRegistration::ReadImages, py::arg("fixedImageFileName"), py::arg("movingImageFileName"))
-            .def("initialize_transform", &KvlAffineRegistration::InitializeTransform)
-            .def("register", &KvlAffineRegistration::Register)
-            .def("write_out_result", &KvlAffineRegistration::WriteOutResults, py::arg("outputFileName"))
-            .def("get_transformation_matrix", &KvlAffineRegistration::GetFinalTransformationMatrix, py::return_value_policy::take_ownership)
-            ;
-    
-     m.def("setGlobalDefaultNumberOfThreads", &setGlobalDefaultNumberOfThreads, "Sets the maximum number of threads for ITK.");
+    m.def("setGlobalDefaultNumberOfThreads", &setGlobalDefaultNumberOfThreads, "Sets the maximum number of threads for ITK.");
 }

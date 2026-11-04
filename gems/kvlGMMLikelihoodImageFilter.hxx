@@ -14,11 +14,9 @@ template< typename TInputImage >
 GMMLikelihoodImageFilter< TInputImage >
 ::GMMLikelihoodImageFilter()
 {
-#if ITK_VERSION_MAJOR >= 5
   // use classic void ThreadedGenerateData( const OutputRegionType& threadRegion, ThreadIdType threadId )
   // instead of default new signature void DynamicThreadedGenerateData( const OutputRegionType& threadRegion )
   this->DynamicMultiThreadingOff();
-#endif  
 }
 
 
@@ -138,32 +136,6 @@ GMMLikelihoodImageFilter< TInputImage >
     std::cout << m_piTermMultiv[i] << std::endl;
     }
     
-#if 0    
-  //std::cout << std::setprecision(std::numeric_limits<long double>::digits10 + 1);
-  //std::cout << std::setprecision(std::numeric_limits<double>::digits10 + 2);
-  //std::cout << std::scientific;
-  for ( int gaussianNumber = 0; gaussianNumber < numberOfGaussians; gaussianNumber++ )
-    {
-    std::cout << "m_Precisions[ " << gaussianNumber << " ]: " << std::endl;
-    for ( int row = 0; row < 2; row++ )
-      {
-      std::cout << "      ";
-      for ( int col = 0; col < 2; col++ )
-        {
-        // std::cout << m_Precisions[ gaussianNumber ][3][row][col] << " ";
-        const double d = m_Precisions[ gaussianNumber ][3][row][col];
-        uint64_t u;
-        memcpy(&u, &d, sizeof(d));
-        std::cout << std::hex << u << " ";
-        }
-      std::cout << std::endl;  
-      }
-  
-    // std::cout << "m_OneOverSqrtDetCov: " << m_OneOverSqrtDetCov[ gaussianNumber ][ 3 ] << std::endl;
- 
-    }
-  
-#endif    
     
   //    
   this->Modified();    
@@ -373,14 +345,6 @@ GMMLikelihoodImageFilter< TInputImage >
       pix[ classNumber ] = likelihood;
       shift += numberOfComponents;
 
-#if 0
-      {
-      const double d = likelihood;
-      uint64_t u;
-      memcpy(&u, &d, sizeof(d));
-      std::cout << std::hex << u << std::endl;
-      }
-#endif      
       
       } // End loop over classes  
           

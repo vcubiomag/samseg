@@ -17,23 +17,9 @@ TetrahedronInteriorConstIterator< TPixel >
                                     const PointType& p1, 
                                     const PointType& p2, 
                                     const PointType& p3 )
-#ifndef USING_STATIC_ARRAY
-: Superclass( ptr, RegionType() ), 
-  m_InterpolatedValues( 4 ), 
-  m_NextRowAdditions( 4 ), 
-  m_NextColumnAdditions( 4 ), 
-  m_NextSliceAdditions( 4 ),
-  m_ColumnBeginInterpolatedValues( 4 ),
-  m_SliceBeginInterpolatedValues( 4 )
-#else
 : Superclass()  //Superclass( ptr, RegionType() )
-#endif
 {
   
-#ifdef GEMS_DEBUG_RASTERIZE_VOXEL_COUNT
-  m_totalVoxel = 0;
-  m_totalVoxelInTetrahedron = 0;
-#endif
 
   // ============================================================================================
   //
@@ -229,9 +215,7 @@ TetrahedronInteriorConstIterator< TPixel >
   m_InterpolatedValues[ 2 ] = pi2;
   m_InterpolatedValues[ 3 ] = pi3;
  
-#ifdef USING_STATIC_ARRAY
   m_NumberOfLoadings = 4;
-#endif
 
   //
   for ( int loadingNumber = 0; loadingNumber < 4; loadingNumber++ ) 
@@ -287,34 +271,6 @@ TetrahedronInteriorConstIterator< TPixel >
 ::AddExtraLoading( const double& alpha0, const double& alpha1, const double& alpha2, const double& alpha3 )
 {
   
-#ifndef USING_STATIC_ARRAY
-  //
-  m_InterpolatedValues.push_back( alpha0 * m_InterpolatedValues[ 0 ] + 
-                                  alpha1 * m_InterpolatedValues[ 1 ] + 
-                                  alpha2 * m_InterpolatedValues[ 2 ] +
-                                  alpha3 * m_InterpolatedValues[ 3 ] );
-  m_ColumnBeginInterpolatedValues.push_back( alpha0 * m_ColumnBeginInterpolatedValues[ 0 ] + 
-                                             alpha1 * m_ColumnBeginInterpolatedValues[ 1 ] + 
-                                             alpha2 * m_ColumnBeginInterpolatedValues[ 2 ] +
-                                             alpha3 * m_ColumnBeginInterpolatedValues[ 3 ] );
-  m_SliceBeginInterpolatedValues.push_back( alpha0 * m_SliceBeginInterpolatedValues[ 0 ] + 
-                                            alpha1 * m_SliceBeginInterpolatedValues[ 1 ] + 
-                                            alpha2 * m_SliceBeginInterpolatedValues[ 2 ] +
-                                            alpha3 * m_SliceBeginInterpolatedValues[ 3 ] );
-
-  m_NextRowAdditions.push_back( alpha0 * m_NextRowAdditions[ 0 ] + 
-                                alpha1 * m_NextRowAdditions[ 1 ] + 
-                                alpha2 * m_NextRowAdditions[ 2 ] +
-                                alpha3 * m_NextRowAdditions[ 3 ] ); 
-  m_NextColumnAdditions.push_back( alpha0 * m_NextColumnAdditions[ 0 ] + 
-                                   alpha1 * m_NextColumnAdditions[ 1 ] + 
-                                   alpha2 * m_NextColumnAdditions[ 2 ] +
-                                   alpha3 * m_NextColumnAdditions[ 3 ] ); 
-  m_NextSliceAdditions.push_back( alpha0 * m_NextSliceAdditions[ 0 ] + 
-                                  alpha1 * m_NextSliceAdditions[ 1 ] + 
-                                  alpha2 * m_NextSliceAdditions[ 2 ] +
-                                  alpha3 * m_NextSliceAdditions[ 3 ] );
-#else
   //
   m_InterpolatedValues[m_NumberOfLoadings] = alpha0 * m_InterpolatedValues[ 0 ] + 
                                              alpha1 * m_InterpolatedValues[ 1 ] + 
@@ -342,7 +298,6 @@ TetrahedronInteriorConstIterator< TPixel >
                                              alpha2 * m_NextSliceAdditions[ 2 ] +
                                              alpha3 * m_NextSliceAdditions[ 3 ];
   m_NumberOfLoadings++;
-#endif
   
  
 }  
@@ -377,9 +332,6 @@ TetrahedronInteriorConstIterator< TPixel >
 ::MoveOnePixel()
 {
   
-#ifdef GEMS_DEBUG_RASTERIZE_VOXEL_COUNT
-  m_totalVoxel++;
-#endif
 
   // In principle, all we need to do is to do 
   //
@@ -398,11 +350,7 @@ TetrahedronInteriorConstIterator< TPixel >
   // although sometimes (when we're at the end of our span) it will be (0,1,0) (second column of M),
   // and even more less frequently (0,0,1) (third column of M)
 
-#ifndef USING_STATIC_ARRAY
-  const int  numberOfLoadings = m_InterpolatedValues.size();
-#else
   const int  numberOfLoadings = m_NumberOfLoadings;
-#endif
   if ( this->m_PositionIndex[ 0 ] < ( this->m_EndIndex[ 0 ] - 1 ) )
     {
     // We can simply walk to the next row

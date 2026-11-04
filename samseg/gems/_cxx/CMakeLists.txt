@@ -1,33 +1,21 @@
-set(PYBIND11_FINDPYTHON ON)
+find_package(Python 3.11 REQUIRED COMPONENTS Interpreter Development.Module)
 
-FetchContent_Declare(pybind11
-  GIT_REPOSITORY https://github.com/pybind/pybind11.git
-  GIT_TAG        v2.13.6
-  GIT_SHALLOW    TRUE
-  FIND_PACKAGE_ARGS QUIET
+execute_process(
+  COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+  OUTPUT_STRIP_TRAILING_WHITESPACE OUTPUT_VARIABLE nanobind_ROOT
 )
-FetchContent_MakeAvailable(pybind11)
+find_package(nanobind CONFIG REQUIRED)
 
-pybind11_add_module(gemsbindings
+# The ITK registration templates are instantiated in these translation units,
+# so nanobind's default of building for size would slow them down.
+nanobind_add_module(gemsbindings NOMINSIZE LTO
   module.cxx
-  pyKvlCalculator.cxx
   pyKvlImage.cxx
   pyKvlMesh.cxx
-  pyKvlOptimizer.cxx
   pyKvlTransform.cxx
-  pyKvlRigidRegistration.cxx
-  pyKvlAffineRegistration.cxx
 )
 
 target_include_directories(gemsbindings PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(gemsbindings PRIVATE samseg_warnings samseg_linkopt kvlGEMSCommon)
-
-# pybind11 debug builds produce objects too large for the linker with -g
-if(NOT MSVC)
-  target_compile_options(gemsbindings PRIVATE
-    $<$<CONFIG:Debug>:-g0>
-    $<$<CONFIG:RelWithDebInfo>:-g0>
-  )
-endif()
+target_link_libraries(gemsbindings PRIVATE samseg_warnings kvlGEMSCommon)
 
 install(TARGETS gemsbindings LIBRARY DESTINATION samseg/gems)

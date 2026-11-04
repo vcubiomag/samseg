@@ -51,10 +51,6 @@ AtlasMeshPositionCostAndGradientCalculator
   m_PositionGradient = 0;
   m_MinLogLikelihoodTimesPrior = 0;
 
-#if KVL_ENABLE_TIME_PROBE  
-  itk::TimeProbe clock;
-  clock.Start();
-#endif
   
   
   bool allocateNewMemory = true;
@@ -115,39 +111,9 @@ AtlasMeshPositionCostAndGradientCalculator
     }
       
     
-#if KVL_ENABLE_TIME_PROBE      
-  clock.Stop();
-  std::cout << "Time taken by initialization: " << clock.GetMean() << std::endl;
-#endif 
     
   // Now rasterize
-#if KVL_ENABLE_TIME_PROBE  
-  clock.Reset();
-  clock.Start();
-  m_ThreadSpecificDataTermRasterizationTimers = std::vector< itk::TimeProbe >( this->GetNumberOfThreads() );
-  m_ThreadSpecificPriorTermRasterizationTimers = std::vector< itk::TimeProbe >( this->GetNumberOfThreads() );
-  m_ThreadSpecificOtherRasterizationTimers = std::vector< itk::TimeProbe >( this->GetNumberOfThreads() );
-#endif  
   Superclass::Rasterize( mesh );
-#if KVL_ENABLE_TIME_PROBE  
-  clock.Stop();
-  std::cout << "Time taken by actual rasterization: " << clock.GetMean() << std::endl;
-  double  dataTermRasterizationTime = 0.0;
-  double  priorTermRasterizationTime = 0.0;
-  double  otherRasterizationTime = 0.0;
-  for ( int threadNumber = 0; threadNumber < this->GetNumberOfThreads(); threadNumber++ )
-    {
-    dataTermRasterizationTime += m_ThreadSpecificDataTermRasterizationTimers[ threadNumber ].GetTotal();
-    priorTermRasterizationTime += m_ThreadSpecificPriorTermRasterizationTimers[ threadNumber ].GetTotal();
-    otherRasterizationTime += m_ThreadSpecificOtherRasterizationTimers[ threadNumber ].GetTotal();
-    }
-  std::cout << "     dataTermRasterizationTime: " <<  dataTermRasterizationTime << std::endl; 
-  std::cout << "     priorTermRasterizationTime: " <<  priorTermRasterizationTime << std::endl; 
-  std::cout << "     otherRasterizationTime: " <<  otherRasterizationTime << std::endl; 
-  
-  clock.Reset();
-  clock.Start();
-#endif  
   
   
   if ( true )
@@ -218,12 +184,6 @@ AtlasMeshPositionCostAndGradientCalculator
     finalGradientIt.Value() = firstThreadGradientIt.Value();
     }
 
-#if KVL_ENABLE_TIME_PROBE  
-  clock.Stop();
-  std::cout << "Time taken by result collection: " << clock.GetMean() << std::endl;
-  clock.Reset();
-  clock.Start();
-#endif
   
   //
   this->PostProcessCostAndGradient( mesh );
@@ -231,10 +191,6 @@ AtlasMeshPositionCostAndGradientCalculator
   // Take care of the desired boundary conditions
   this->ImposeBoundaryCondition( mesh );
   
-#if KVL_ENABLE_TIME_PROBE  
-  clock.Stop();
-  std::cout << "Time taken by boundary condition imposition: " << clock.GetMean() << std::endl;
-#endif   
     
 }    
   
@@ -360,45 +316,8 @@ AtlasMeshPositionCostAndGradientCalculator
     return false;
     }
 
-#if KVL_ENABLE_TIME_PROBE  
-  m_ThreadSpecificOtherRasterizationTimers[ threadNumber ].Start();
-#endif
   
     
-#if 0  
-  // We start with an empty gradient vector in each 
-  AtlasPositionGradientType  gradientInVertex0( 0.0 );
-  AtlasPositionGradientType  gradientInVertex1( 0.0 );
-  AtlasPositionGradientType  gradientInVertex2( 0.0 );
-  AtlasPositionGradientType  gradientInVertex3( 0.0 );
-  double  priorPlusDataCost = 0.0;
-  
-  // Cache relevant things about the tetrahedron
-  ReferenceTetrahedronInfo  info;
-  mesh->GetCellData( tetrahedronId, &info );
- 
-  AtlasMesh::CellAutoPointer  cell;
-  mesh->GetCell( tetrahedronId, cell );
-
-  AtlasMesh::CellType::PointIdIterator  pit = cell->PointIdsBegin();
-  const AtlasMesh::PointIdentifier  id0 = *pit;
-  ++pit;
-  const AtlasMesh::PointIdentifier  id1 = *pit;
-  ++pit;
-  const AtlasMesh::PointIdentifier  id2 = *pit;
-  ++pit;
-  const AtlasMesh::PointIdentifier  id3 = *pit;
-  
-  AtlasMesh::PointType p0;
-  AtlasMesh::PointType p1;
-  AtlasMesh::PointType p2;
-  AtlasMesh::PointType p3;
-  mesh->GetPoint( id0, &p0 );
-  mesh->GetPoint( id1, &p1 );
-  mesh->GetPoint( id2, &p2 );
-  mesh->GetPoint( id3, &p3 );
-  
-#else
   
   // Cache relevant things about the tetrahedron
   //ReferenceTetrahedronInfo  info;
@@ -447,19 +366,12 @@ AtlasMeshPositionCostAndGradientCalculator
   AtlasPositionGradientThreadAccumType&  gradientInVertex3 = m_ThreadSpecificPositionGradients[ threadNumber ]->ElementAt( id3 );
 
   
-#endif  
   
-#if KVL_ENABLE_TIME_PROBE  
-  m_ThreadSpecificOtherRasterizationTimers[ threadNumber ].Stop();
-#endif  
 
   
   // Add contribution to cost and gradient of the deformation prior
   if ( !m_IgnoreDeformationPrior )
     {
-#if KVL_ENABLE_TIME_PROBE  
-    m_ThreadSpecificPriorTermRasterizationTimers[ threadNumber ].Start();
-#endif    
     if ( !this->AddPriorContributionOfTetrahedron( p0, p1, p2, p3,
                                                    info, 
                                                    priorPlusDataCost,
@@ -469,14 +381,8 @@ AtlasMeshPositionCostAndGradientCalculator
                                                    gradientInVertex3 ) )
       {
       m_Abort = true;
-#if KVL_ENABLE_TIME_PROBE  
-      m_ThreadSpecificPriorTermRasterizationTimers[ threadNumber ].Stop();
-#endif      
       return false;
       }
-#if KVL_ENABLE_TIME_PROBE  
-    m_ThreadSpecificPriorTermRasterizationTimers[ threadNumber ].Stop();
-#endif 
     } // End test if we need to include prior term
 
   
@@ -484,9 +390,6 @@ AtlasMeshPositionCostAndGradientCalculator
   // Add contribution to cost and gradient of the data term
   if( !m_OnlyDeformationPrior )
     {
-#if KVL_ENABLE_TIME_PROBE  
-    m_ThreadSpecificDataTermRasterizationTimers[ threadNumber ].Start();
-#endif
     
     const AtlasAlphasType&  alphasInVertex0 = mesh->GetPointData()->ElementAt( id0 ).m_Alphas;
     const AtlasAlphasType&  alphasInVertex1 = mesh->GetPointData()->ElementAt( id1 ).m_Alphas;
@@ -504,9 +407,6 @@ AtlasMeshPositionCostAndGradientCalculator
                                             gradientInVertex2, 
                                             gradientInVertex3 );
     
-#if KVL_ENABLE_TIME_PROBE  
-    m_ThreadSpecificDataTermRasterizationTimers[ threadNumber ].Stop();
-#endif    
     } // End test if we need to include the data term
   
 
@@ -707,12 +607,6 @@ AtlasMeshPositionCostAndGradientCalculator
       this->ImposeAffineBoundaryConditions( mesh );  
       break;
       } 
-    case TRANSLATION: 
-      {
-      //std::cout << "TRANSLATION" << std::endl;
-      this->ImposeTranslationBoundaryConditions( mesh );  
-      break;
-      } 
     default:
       {
       //std::cout << "NONE" << std::endl;
@@ -864,50 +758,6 @@ AtlasMeshPositionCostAndGradientCalculator
   const  vnl_matrix< double >  conformedG = m_AffineProjectionMatrix * ( m_AffineProjectionMatrix.transpose() * G );
   //const  vnl_matrix< double >  conformedG 
   //       = m_X * ( vnl_inverse( m_X.transpose() * m_X ) * ( m_X.transpose() * G ) );
-  
-  // Now copy the result back into our gradient representation
-  gradientIt = m_PositionGradient->Begin();
-  for ( int  rowNumber = 0; rowNumber < numberOfRows; ++rowNumber, ++gradientIt )
-   {
-   gradientIt.Value()[ 0 ] = conformedG( rowNumber, 0 );  
-   gradientIt.Value()[ 1 ] = conformedG( rowNumber, 1 );  
-   gradientIt.Value()[ 2 ] = conformedG( rowNumber, 2 );  
-   }  
-    
-}
-
-
-
-
-//
-//
-//
-void
-AtlasMeshPositionCostAndGradientCalculator
-::ImposeTranslationBoundaryConditions( const AtlasMesh* mesh )
-{
-  // Same as for affine case, but just simpler (X is just a (normalized) column of ones)
-  
-  // Let's first construct X and G
-  const int  numberOfRows = mesh->GetPoints()->Size();
-  vnl_matrix< double >  X( numberOfRows, 1 );
-  vnl_matrix< double >  G( numberOfRows, 3 );
-  AtlasMesh::PointsContainer::ConstIterator pointIt = mesh->GetPoints()->Begin();
-  AtlasPositionGradientContainerType::Iterator  gradientIt = m_PositionGradient->Begin();
-  for ( int  rowNumber = 0; rowNumber < numberOfRows; ++rowNumber, ++pointIt, ++gradientIt )
-   {
-   //
-   X( rowNumber, 0 ) = 1.0;  
-  
-   //
-   G( rowNumber, 0 ) = gradientIt.Value()[ 0 ];
-   G( rowNumber, 1 ) = gradientIt.Value()[ 1 ];
-   G( rowNumber, 2 ) = gradientIt.Value()[ 2 ];
-   }     
-  X.normalize_columns(); // Effectively performs Gram-Schmidt Orthonormalization
-  
-  // Compute  conformedG = X * X^T * G
-  const  vnl_matrix< double >  conformedG = X * ( X.transpose() * G );
   
   // Now copy the result back into our gradient representation
   gradientIt = m_PositionGradient->Begin();

@@ -1,12 +1,12 @@
 #ifndef GEMS_KVLIMAGE_H
 #define GEMS_KVLIMAGE_H
 
-#include <pybind11/pybind11.h>
-#include <pybind11/numpy.h>
+#include <array>
+#include <string>
+#include <vector>
 #include "itkImage.h"
+#include "pyKvlNumpy.h"
 #include "pyKvlTransform.h"
-
-namespace py = pybind11;
 
 typedef itk::Image< float, 3 >  ImageType;
 typedef ImageType::Pointer ImagePointer;
@@ -15,27 +15,22 @@ class KvlImage {
 public:
     ImagePointer m_image;
     TransformPointer m_transform;
-    std::vector<int> m_non_cropped_image_size;
-    py::tuple m_crop_slices;
+    std::vector<std::array<int, 2>> m_crop_slices;
 
     // Implements kvlReadImage
     KvlImage(const std::string &imageFileName);
     // Implements kvlReadCroppedImage
     KvlImage(const std::string &imageFileName, const std::string &boundingFileName);
-    KvlImage(const py::array_t<float> &buffer);
-    std::unique_ptr<KvlTransform> GetTransform();
-    py::array_t<float> GetImageBuffer();
-    std::vector<int> GetNonCroppedImageSize();
-    py::tuple GetCropSlices();
-    void Write(std::string, KvlTransform &);
-    void WriteImage(std::string);
-    static py::array_t<float> smoothImageBuffer(const py::array_t<float>& imageBuffer, std::vector<double> sigmas);
+    KvlImage(const ImageBuffer &buffer);
+    KvlTransform GetTransform() const;
+    NumpyArray<float> GetImageBuffer() const;
+    nb::tuple GetCropSlices() const;
+    void Write(const std::string &fileName, const KvlTransform &transform) const;
+    static NumpyArray<float> smoothImageBuffer(const ImageBuffer &imageBuffer, const std::vector<double> &sigmas);
 
 private:
-    static ImagePointer numpy_to_image(const py::array_t<float> &buffer);
-    static py::array_t<float> image_to_numpy(ImagePointer image);
+    static ImagePointer numpy_to_image(const ImageBuffer &buffer);
+    static NumpyArray<float> image_to_numpy(ImagePointer image);
 };
-
-
 
 #endif //GEMS_KVLIMAGE_H
