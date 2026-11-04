@@ -4,8 +4,8 @@
 #include "itkAffineTransform.h"
 #include "pyKvlNumpy.h"
 
-typedef itk::AffineTransform< double, 3 > TransformType;
-typedef TransformType::Pointer TransformPointer;
+using TransformType = itk::AffineTransform< double, 3 >;
+using TransformPointer = TransformType::Pointer;
 
 class KvlTransform {
 public:

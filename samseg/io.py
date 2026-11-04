@@ -10,16 +10,14 @@ def kvlReadSharedGMMParameters(fileName):
     #   mergedName numberOfComponents searchString(s)
     sharedGMMParameters = []
     with open(fileName) as fid:
-        for textLine in fid.readlines():
-            # Remove leading and trailing blanks
-            components = textLine.strip().split()
+        for textLine in fid:
+            components = textLine.split()
             if len(components) > 0 and components[0] != '#':
                 if len(components) < 2:
-                    raise ValueError( 'Can''t parse line: {0}'.format(textLine))
+                    raise ValueError(f"Can't parse line: {textLine}")
                 mergedName = components[0]
                 numberOfComponents = int(components[1])
                 searchStrings = components[2:]
-                # Add to sharedGMMParameters structure array
                 sharedGMMParameters.append(GMMparameter(mergedName, numberOfComponents, searchStrings))
     return sharedGMMParameters
 
@@ -28,12 +26,11 @@ def kvlReadCompressionLookupTable(fileName):
     # Format is "FreeSurferLabel compressedLabel name R G B A"
     table = []
     with open(fileName) as fid:
-        for line in fid.readlines():
+        for line in fid:
             FreeSurferLabel, compressedLabel, name, R, G, B, A = [
                 data_type(value) for data_type, value in zip(
                     (int, int, str, int, int, int, int),
                     line.split())]
-            # Add contents to output matrices
             table.append({
                 'FreeSurferLabel': FreeSurferLabel,
                 'compressedLabel': compressedLabel,

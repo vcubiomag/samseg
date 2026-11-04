@@ -8,8 +8,8 @@
 #include "pyKvlNumpy.h"
 #include "pyKvlTransform.h"
 
-typedef itk::Image< float, 3 >  ImageType;
-typedef ImageType::Pointer ImagePointer;
+using ImageType = itk::Image< float, 3 >;
+using ImagePointer = ImageType::Pointer;
 
 class KvlImage {
 public:
@@ -23,14 +23,15 @@ public:
     KvlImage(const std::string &imageFileName, const std::string &boundingFileName);
     KvlImage(const ImageBuffer &buffer);
     KvlTransform GetTransform() const;
-    NumpyArray<float> GetImageBuffer() const;
+    NumpyArray<const float> GetImageBuffer() const;
     nb::tuple GetCropSlices() const;
     void Write(const std::string &fileName, const KvlTransform &transform) const;
     static NumpyArray<float> smoothImageBuffer(const ImageBuffer &imageBuffer, const std::vector<double> &sigmas);
 
 private:
     static ImagePointer numpy_to_image(const ImageBuffer &buffer);
-    static NumpyArray<float> image_to_numpy(ImagePointer image);
+    template <typename T>
+    static NumpyArray<T> image_to_numpy(ImagePointer image);
 };
 
 #endif //GEMS_KVLIMAGE_H

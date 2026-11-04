@@ -1,16 +1,13 @@
 #ifndef __kvlAtlasMesh_h
 #define __kvlAtlasMesh_h
 
-
 #include "itkMesh.h"
 
 #include "itkDefaultStaticMeshTraits.h"
 #include "itkVector.h"
 
-
 namespace kvl
 {
-
 struct ReferenceTetrahedronInfo
 {
   double  m_ReferenceVolumeTimesK;
@@ -30,11 +27,9 @@ struct ReferenceTetrahedronInfo
   double  m_Z23;
   double  m_Z33;
   double  m_Z43;
-
 };
 
-
-typedef itk::Array< float >  AtlasAlphasType;
+using AtlasAlphasType = itk::Array< float >;
 
 struct PointParameters
 {
@@ -43,61 +38,14 @@ struct PointParameters
   bool  m_CanMoveX;
   bool  m_CanMoveY;
   bool  m_CanMoveZ;
-
 };
 
+using AtlasMeshTraits = itk::DefaultStaticMeshTraits< PointParameters, 3, 3, double, double, ReferenceTetrahedronInfo >;
 
-// Some typedefs
-  typedef itk::DefaultStaticMeshTraits< PointParameters, 3, 3, 
-                                        double, double, ReferenceTetrahedronInfo >  AtlasMeshTraits;
+using AtlasMesh = itk::Mesh< PointParameters, 3, AtlasMeshTraits >;
 
-typedef itk::Mesh< PointParameters, 3, AtlasMeshTraits >  AtlasMesh;
-
-typedef itk::Vector< double, 3 >  AtlasPositionGradientType;
-  typedef itk::VectorContainer< AtlasMesh::PointIdentifier, AtlasPositionGradientType > 
-                                                                  AtlasPositionGradientContainerType;
-struct Curvature
-  {
-  float  m_Curvature_dxdx;
-  float  m_Curvature_dydy;
-  float  m_Curvature_dzdz;
-  float  m_Curvature_dxdy;
-  float  m_Curvature_dxdz;
-  float  m_Curvature_dydz;
-
-  Curvature() : m_Curvature_dxdx( 0 ), m_Curvature_dydy( 0 ), m_Curvature_dzdz( 0 ),
-                m_Curvature_dxdy( 0 ), m_Curvature_dxdz( 0 ), m_Curvature_dydz( 0 ) {}
-  ~Curvature() {}
-
-  const Curvature& operator+=(const Curvature& curvature )
-    {
-    m_Curvature_dxdx += curvature.m_Curvature_dxdx;
-    m_Curvature_dydy += curvature.m_Curvature_dydy;
-    m_Curvature_dzdz += curvature.m_Curvature_dzdz;
-    m_Curvature_dxdy += curvature.m_Curvature_dxdy;
-    m_Curvature_dxdz += curvature.m_Curvature_dxdz;
-    m_Curvature_dydz += curvature.m_Curvature_dydz;
-
-    return *this;
-    }
-
-  const Curvature& operator-=(const Curvature& curvature )
-    {
-    m_Curvature_dxdx -= curvature.m_Curvature_dxdx;
-    m_Curvature_dydy -= curvature.m_Curvature_dydy;
-    m_Curvature_dzdz -= curvature.m_Curvature_dzdz;
-    m_Curvature_dxdy -= curvature.m_Curvature_dxdy;
-    m_Curvature_dxdz -= curvature.m_Curvature_dxdz;
-    m_Curvature_dydz -= curvature.m_Curvature_dydz;
-
-    return *this;
-    }
-
-  };
-
-  typedef itk::VectorContainer< AtlasMesh::PointIdentifier, Curvature >   AtlasPositionCurvatureContainerType;
-  
-} // end namespace kvl
-
+using AtlasPositionGradientType = itk::Vector< double, 3 >;
+  using AtlasPositionGradientContainerType = itk::VectorContainer< AtlasMesh::PointIdentifier, AtlasPositionGradientType >;
+}
 
 #endif

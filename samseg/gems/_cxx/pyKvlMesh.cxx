@@ -1,61 +1,113 @@
-#include "kvlAtlasMesh.h"
-#include <itkImageRegionConstIterator.h>
-#include "itkMacro.h"
 #include "pyKvlMesh.h"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include "itkMacro.h"
+#include "itkTetrahedronCell.h"
+#include "kvlAtlasMeshDrawer.h"
 #include "vnl/vnl_det.h"
-#include "itkCellInterface.h"
-#include "kvlAtlasMeshAlphaDrawer.h"
-#include "kvlAtlasMeshMultiAlphaDrawer.h"
-#include "kvlAtlasMeshValueDrawer.h"
 
+namespace {
 
-#define XYZ_DIMENSIONS 3
-
-KvlMesh::KvlMesh(MeshPointer &aMesh) {
-    mesh = aMesh;
+kvl::ImageSize ToImageSize(const std::vector<size_t> &size) {
+    return {static_cast<long>(size[0]), static_cast<long>(size[1]), static_cast<long>(size[2])};
 }
+
+// Writes a row of probabilities as 16 bit priors
+void WriteRow(uint16_t *voxels, long count, double value, double step) {
+    for (long i = 0; i < count; i++) {
+        const double probability = std::clamp(value + i * step, 0.0, 1.0);
+        voxels[i] = static_cast<uint16_t>(probability * 65535 + .5);
+    }
+}
+
+template <typename T>
+T *AsMutable(const T *pointer) {
+    return const_cast<T *>(pointer);
+}
+
+} // namespace
 
 NumpyArray<double> KvlMesh::GetPointSet() const {
-    return PointSetToNumpy(mesh->GetPoints());
-}
-
-NumpyArray<double> KvlMesh::GetAlphas() const {
-    return AlphasToNumpy(mesh->GetPointData());
+    const auto &points = mesh->GetPoints()->CastToSTLConstContainer();
+    auto *data = allocateZeroedArray<double>(points.size() * 3);
+    std::memcpy(data, points.data()->GetDataPointer(), points.size() * 3 * sizeof(double));
+    return createNumpyArrayCStyle({points.size(), size_t(3)}, data);
 }
 
 void KvlMesh::SetPointSet(const Matrix &source) {
-    PointSetPointer points = const_cast<PointSetPointer>(mesh->GetPoints());
-    CopyNumpyToPointSet(points, source);
-}
-
-void KvlMesh::SetAlphas(const nb::object &source) {
-    // Callers assign nested lists as well as arrays, and ndarray casters only accept array-like objects.
-    nb::object array = nb::module_::import_("numpy").attr("asarray")(source, nb::arg("dtype") = "float64");
-    PointDataPointer alphas = const_cast<PointDataPointer>(mesh->GetPointData());
-    CopyNumpyToPointDataSet(alphas, nb::cast<Matrix>(array));
-}
-
-void TransformMeshPoints(MeshPointer mesh, const double *scaleFactor) {
-    PointSetPointer points = const_cast<PointSetPointer>(mesh->GetPoints());
-    for (auto pointsIterator = points->Begin(); pointsIterator != points->End(); ++pointsIterator) {
-        for (int xyzIndex = 0; xyzIndex < XYZ_DIMENSIONS; xyzIndex++) {
-            pointsIterator.Value()[xyzIndex] *= scaleFactor[xyzIndex];
+    auto &points = AsMutable(mesh->GetPoints())->CastToSTLContainer();
+    if (source.shape(1) != 3) {
+        itkGenericExceptionMacro("source points must have 3 coordinates not " << source.shape(1));
+    }
+    if (source.shape(0) != points.size()) {
+        itkGenericExceptionMacro("source point count of " << source.shape(0) << " not equal to mesh point count of " << points.size());
+    }
+    for (size_t node = 0; node < points.size(); node++) {
+        for (int axis = 0; axis < 3; axis++) {
+            points[node][axis] = source(node, axis);
         }
     }
 }
 
-void TransformCellData(MeshPointer mesh, const double *scaling) {
+NumpyArray<double> KvlMesh::GetAlphas() const {
+    const auto &parameters = mesh->GetPointData()->CastToSTLConstContainer();
+    const size_t numberOfLabels = parameters.front().m_Alphas.Size();
+    auto *data = allocateZeroedArray<double>(parameters.size() * numberOfLabels);
+    double *row = data;
+    for (const auto &parameter : parameters) {
+        row = std::copy_n(parameter.m_Alphas.data_block(), numberOfLabels, row);
+    }
+    return createNumpyArrayCStyle({parameters.size(), numberOfLabels}, data);
+}
+
+void KvlMesh::SetAlphas(const nb::object &source) {
+    // Callers assign nested lists as well as arrays, and ndarray casters only accept array-like objects.
+    const nb::object array = nb::module_::import_("numpy").attr("asarray")(source, nb::arg("dtype") = "float64");
+    const Matrix alphas = nb::cast<Matrix>(array);
+    auto *container = AsMutable(mesh->GetPointData());
+    auto &parameters = container->CastToSTLContainer();
+    if (alphas.shape(0) != parameters.size()) {
+        itkGenericExceptionMacro("source data point count of " << alphas.shape(0) << " not equal to mesh point count of " << parameters.size());
+    }
+    const size_t numberOfLabels = alphas.shape(1);
+    if (numberOfLabels == 0) {
+        itkGenericExceptionMacro("source data must have a positive number of labels");
+    }
+    for (size_t node = 0; node < parameters.size(); node++) {
+        parameters[node].m_Alphas.SetSize(numberOfLabels);
+        for (size_t label = 0; label < numberOfLabels; label++) {
+            parameters[node].m_Alphas[label] = static_cast<float>(alphas(node, label));
+        }
+    }
+    container->Modified();
+}
+
+void KvlMesh::Scale(const std::vector<double> &scaling) {
+    double factors[3];
+    if (scaling.size() == 1) {
+        std::fill_n(factors, 3, scaling[0]);
+    } else if (scaling.size() == 3) {
+        std::copy_n(scaling.begin(), 3, factors);
+    } else {
+        itkGenericExceptionMacro("mesh scaling dimensions must be either 1 or 3 not " << scaling.size());
+    }
+
+    for (auto &point : AsMutable(mesh->GetPoints())->CastToSTLContainer()) {
+        for (int axis = 0; axis < 3; axis++) {
+            point[axis] *= factors[axis];
+        }
+    }
+
     // Also the reference position of the mesh has changed. Note, however, that we don't
     // actually have access to the original reference position, only some sufficient
     // statistics calculated from it. In particular, we have only the three first columns
     // of the matrix Z = inv( X ) = inv( [ p0 p1 p2 p3; 1 1 1 1 ] ). The transformed
     // position Xtrans is given by
     //
-    //     Xtrans = diag( scaling[0] scaling[ 1 ] scaling[ 2 ] 1 ) * X + [ translation[ 0 ] translation[ 1 ] translation[ 2 ] 1 ]'
+    //     Xtrans = diag( scaling[0] scaling[ 1 ] scaling[ 2 ] 1 ) * X
     //
-    // but since we'll also end up calculating the upper 3x3 matrix of Ytrans * Ztrans
-    // (with Y the equivalent of X but in the deformed mesh)
-    // to evaluate the deformation penatly, we can safely drop the translation part.
     // In short, we will calculate the first 3 columns of the matrix
     //
     //    Ztrans = inv( diag( scaling[0] scaling[ 1 ] scaling[ 2 ] 1 ) * X )
@@ -63,113 +115,57 @@ void TransformCellData(MeshPointer mesh, const double *scaling) {
     //           = Z * diag( 1/scaling[0] 1/scaling[1] 1/scaling[2] 1 )
     //
     // which is given by multiplying each column i of Z with a factor 1/scaling[i]
-    //
-    kvl::AtlasMesh::CellDataContainer* cellData = const_cast<kvl::AtlasMesh::CellDataContainer*>(mesh->GetCellData());
-    for ( kvl::AtlasMesh::CellDataContainer::Iterator  it = cellData->Begin();
-          it != mesh->GetCellData()->End(); ++it )
-    {
-        it.Value().m_ReferenceVolumeTimesK *= ( scaling[ 0 ] * scaling[ 1 ] * scaling[ 2 ] );
+    auto *cellData = AsMutable(mesh->GetCellData());
+    for (auto &info : cellData->CastToSTLContainer()) {
+        info.m_ReferenceVolumeTimesK *= factors[0] * factors[1] * factors[2];
 
-        it.Value().m_Z11 /= scaling[ 0 ];
-        it.Value().m_Z21 /= scaling[ 0 ];
-        it.Value().m_Z31 /= scaling[ 0 ];
-        it.Value().m_Z41 /= scaling[ 0 ];
+        info.m_Z11 /= factors[0];
+        info.m_Z21 /= factors[0];
+        info.m_Z31 /= factors[0];
+        info.m_Z41 /= factors[0];
 
-        it.Value().m_Z12 /= scaling[ 1 ];
-        it.Value().m_Z22 /= scaling[ 1 ];
-        it.Value().m_Z32 /= scaling[ 1 ];
-        it.Value().m_Z42 /= scaling[ 1 ];
+        info.m_Z12 /= factors[1];
+        info.m_Z22 /= factors[1];
+        info.m_Z32 /= factors[1];
+        info.m_Z42 /= factors[1];
 
-        it.Value().m_Z13 /= scaling[ 2 ];
-        it.Value().m_Z23 /= scaling[ 2 ];
-        it.Value().m_Z33 /= scaling[ 2 ];
-        it.Value().m_Z43 /= scaling[ 2 ];
+        info.m_Z13 /= factors[2];
+        info.m_Z23 /= factors[2];
+        info.m_Z33 /= factors[2];
+        info.m_Z43 /= factors[2];
     }
-}
-
-void KvlMesh::Scale(const SCALE_3D &scaling) {
-    auto scaleShape = scaling.size();
-    double scaleFactor[XYZ_DIMENSIONS];
-    if(scaleShape == 1) {
-        scaleFactor[0] = scaleFactor[1] = scaleFactor[2] = scaling[0];
-    } else if (scaleShape == 3) {
-        for(int xyzIndex=0; xyzIndex < XYZ_DIMENSIONS; xyzIndex++) {
-            scaleFactor[xyzIndex] = scaling[xyzIndex];
-        }
-    } else {
-        itkExceptionMacro("mesh scaling dimensions must be either 1 or 3 not " << scaleShape);
-    }
-    TransformMeshPoints(mesh, scaleFactor);
-    TransformCellData(mesh, scaleFactor);
-}
-
-KvlMeshCollection::KvlMeshCollection() {
-    meshCollection = kvl::AtlasMeshCollection::New();
+    cellData->Modified();
 }
 
 void KvlMeshCollection::Read(const std::string &meshCollectionFileName) {
     if (!meshCollection->Read(meshCollectionFileName.c_str())) {
-        itkExceptionMacro("Couldn't read mesh collection from file " << meshCollectionFileName);
+        itkGenericExceptionMacro("Couldn't read mesh collection from file " << meshCollectionFileName);
     }
-    std::cout << "Read mesh collection: " << meshCollectionFileName << std::endl;
-}
-
-void ApplyTransformToMeshes(MeshCollectionPointer meshCollection, const TransformPointer transform)
-{
-    meshCollection->Transform( -1, transform );
-    for ( unsigned int i = 0; i < meshCollection->GetNumberOfMeshes(); i++ )
-    {
-        meshCollection->Transform( i, transform );
-    }
-}
-
-void ReverseTetrahedronSidedness(MeshCollectionPointer meshCollection) {
-    //std::cout << "Careful here: the applied transformation will turn positive tetrahedra into negative ones." << std::endl;
-    //std::cout << transform->GetMatrix().GetVnlMatrix() << std::endl;
-    //std::cout << " determinant: " << determinant << std::endl;
-    //std::cout << "Starting to swap the point assignments of each tetrahedron..." << std::endl;
-    kvl::AtlasMesh::CellsContainer* cells = meshCollection-> GetCells();
-
-    for ( kvl::AtlasMesh::CellsContainer::Iterator  cellIt = cells->Begin();
-          cellIt != meshCollection->GetCells()->End(); ++cellIt )
-    {
-        kvl::AtlasMesh::CellType*  cell = cellIt.Value();
-
-        if( cell->GetType() != kvl::AtlasMesh::CellType::TETRAHEDRON_CELL )
-        {
-            continue;
-        }
-
-        // Swap points assigned to first two vertices. This will readily turn negative tetrahedra
-        //into positives ones.
-        kvl::AtlasMesh::CellType::PointIdIterator  pit = cell->PointIdsBegin();
-        const kvl::AtlasMesh::PointIdentifier  p0Id = *pit;
-        ++pit;
-        const kvl::AtlasMesh::PointIdentifier  p1Id = *pit;
-
-        pit = cell->PointIdsBegin();
-        *pit = p1Id;
-        ++pit;
-        *pit = p0Id;
-    } // End loop over all tetrahedra
-
 }
 
 void KvlMeshCollection::Transform(const KvlTransform &kvlTransform) {
-    auto transform = kvlTransform.GetTransform();
-    ApplyTransformToMeshes(meshCollection, transform);
-    const float  determinant = vnl_det( transform->GetMatrix().GetVnlMatrix() );
-    if (determinant < 0) {
-        ReverseTetrahedronSidedness(meshCollection);
+    const auto transform = kvlTransform.GetTransform();
+    meshCollection->Transform(-1, transform);
+    for (unsigned int i = 0; i < meshCollection->GetNumberOfMeshes(); i++) {
+        meshCollection->Transform(i, transform);
+    }
+
+    // A transform with a negative determinant turns positive tetrahedra into negative ones.
+    // Swapping the points assigned to the first two vertices turns them into positive ones again.
+    if (vnl_det(transform->GetMatrix().GetVnlMatrix()) < 0) {
+        auto *cells = meshCollection->GetCells();
+        for (auto *cell : cells->CastToSTLContainer()) {
+            auto *pointIds = cell->PointIdsBegin();
+            std::swap(pointIds[0], pointIds[1]);
+        }
+        cells->Modified();
     }
 }
 
-
 void KvlMeshCollection::Write(const std::string &meshCollectionFileName) {
     if (!meshCollection->Write(meshCollectionFileName.c_str())) {
-        itkExceptionMacro("Couldn't write mesh collection to file " << meshCollectionFileName);
+        itkGenericExceptionMacro("Couldn't write mesh collection to file " << meshCollectionFileName);
     }
-    std::cout << "Wrote mesh collection: " << meshCollectionFileName << std::endl;
 }
 
 void KvlMeshCollection::SetK(double k) {
@@ -181,400 +177,231 @@ double KvlMeshCollection::GetK() const {
 }
 
 KvlMesh *KvlMeshCollection::GetReferenceMesh() {
-    MeshPointer mesh = meshCollection->GetReferenceMesh();
-    return new KvlMesh(mesh);
+    return new KvlMesh(meshCollection->GetReferenceMesh());
 }
 
 NumpyArray<uint16_t> KvlMesh::RasterizeMesh(const std::vector<size_t> &size, int classNumber) {
-    // Some typedefs
-    typedef kvl::AtlasMeshAlphaDrawer::ImageType  AlphaImageType;
-    typedef AlphaImageType::SizeType  SizeType;
-    typedef kvl::AtlasMeshMultiAlphaDrawer::ImageType  MultiAlphasImageType;
+    const kvl::ImageSize imageSize = ToImageSize(size);
+    const size_t numberOfVoxels = size[0] * size[1] * size[2];
 
-    // Retrieve input arguments
-    kvl::AtlasMesh::ConstPointer constMesh = static_cast< const kvl::AtlasMesh* >( mesh );
-    SizeType imageSize;
-    for ( int i = 0; i < 3; i++ )
-    {
-        imageSize[ i ] = size[i];
-    }
+    if (classNumber >= 0) {
+        auto *buffer = allocateZeroedArray<uint16_t>(numberOfVoxels);
 
-    if ( classNumber >= 0 )
-    {
-        // Rasterize the specified prior. If the class number is 0, then pre-fill everything
-        // so that parts not overlayed by the mesh are still considered to the background
-        kvl::AtlasMeshAlphaDrawer::Pointer  alphaDrawer = kvl::AtlasMeshAlphaDrawer::New();
-        alphaDrawer->SetRegions( imageSize );
-        alphaDrawer->SetClassNumber( classNumber );
-        if ( classNumber == 0 )
-        {
-            ( const_cast< AlphaImageType* >( alphaDrawer->GetImage() ) )->FillBuffer( 1.0 );
+        // Parts not overlaid by the mesh are considered to be background, which is class 0
+        const bool isBackground = classNumber == 0;
+        if (isBackground) {
+            std::fill_n(buffer, numberOfVoxels, uint16_t(65535));
         }
-        alphaDrawer->Rasterize( mesh );
 
-        std::vector<size_t> shape = {imageSize[ 0 ], imageSize[ 1 ], imageSize[ 2 ]};
-        auto const buffer = new uint16_t[shape[0]*shape[1]*shape[2]];
-        auto data = buffer;
-
-        itk::ImageRegionConstIterator< AlphaImageType >
-                it( alphaDrawer->GetImage(),
-                    alphaDrawer->GetImage()->GetBufferedRegion() );
-        for ( ;!it.IsAtEnd(); ++it, ++data )
-        {
-            float  probability = it.Value();
-            if ( probability < 0 )
-            {
-                probability = 0.0f;
-            }
-            else if ( probability > 1 )
-            {
-                probability = 1.0f;
-            }
-            *data = static_cast< unsigned short >( probability * 65535 + .5 );
-        }
-        return createNumpyArrayFStyle(shape, buffer);
-
-    }
-    else
-    {
-        // Rasterize all priors simultaneously
-        const unsigned int  numberOfClasses = mesh->GetPointData()->Begin().Value().m_Alphas.Size();
-
-        kvl::AtlasMeshMultiAlphaDrawer::Pointer  drawer = kvl::AtlasMeshMultiAlphaDrawer::New();
-        drawer->SetRegions( imageSize );
-        drawer->Rasterize( mesh );
-        MultiAlphasImageType::ConstPointer  alphasImage = drawer->GetImage();
-
-        std::vector<size_t> shape = {imageSize[ 0 ], imageSize[ 1 ], imageSize[ 2 ], numberOfClasses};
-
-        auto const buffer = new uint16_t[shape[0]*shape[1]*shape[2]*shape[3]];
-        auto data = buffer;
-
-        for ( int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
-        {
-            // Loop over all voxels
-            itk::ImageRegionConstIterator< MultiAlphasImageType >  alphasIt( alphasImage,
-                                                                             alphasImage->GetBufferedRegion() );
-            for ( ;!alphasIt.IsAtEnd(); ++alphasIt, ++data )
-            {
-                float  probability = 0.0f;
-                if ( alphasIt.Value().sum() == 0 )
-                {
-                    // Outside of mesh so not computed
+        const auto table = kvl::TetrahedronTable::Get(mesh);
+        const auto &parameters = mesh->GetPointData()->CastToSTLConstContainer();
+        kvl::DrawMesh<float>(mesh, imageSize,
+            [&](size_t t, auto &channels) {
+                const auto &ids = table->m_Vertices[t];
+                const std::array<float, 4> values{parameters[ids[0]].m_Alphas[classNumber], parameters[ids[1]].m_Alphas[classNumber],
+                                                  parameters[ids[2]].m_Alphas[classNumber], parameters[ids[3]].m_Alphas[classNumber]};
+                if (isBackground || values[0] != 0 || values[1] != 0 || values[2] != 0 || values[3] != 0) {
+                    channels.push_back({0, values});
                 }
-                else
-                {
-                    probability = alphasIt.Value()[ classNumber ];
-                    if ( probability < 0 )
-                    {
-                        probability = 0.0f;
-                    }
-                    else if ( probability > 1 )
-                    {
-                        probability = 1.0f;
-                    }
-                } // End test if outside mesh area
+            },
+            [&](size_t, long voxel, long count, double value, double step) { WriteRow(buffer + voxel, count, value, step); });
+        return createNumpyArrayFStyle({size[0], size[1], size[2]}, buffer);
+    }
 
-                *data = static_cast< uint16_t >( probability * 65535 + .5 );
-            }
-        } // End loop over all labels
-        return createNumpyArrayFStyle(shape, buffer);
-    }  // End test if rasterizing one prior or all priors simultaneously
-
+    const size_t numberOfClasses = mesh->GetPointData()->Begin().Value().m_Alphas.Size();
+    auto *buffer = allocateZeroedArray<uint16_t>(numberOfVoxels * numberOfClasses);
+    kvl::DrawAlphas(mesh, imageSize, [&](size_t channel, long voxel, long count, double value, double step) {
+        WriteRow(buffer + channel * numberOfVoxels + voxel, count, value, step);
+    });
+    return createNumpyArrayFStyle({size[0], size[1], size[2], numberOfClasses}, buffer);
 }
 
-
-NumpyArray<double> KvlMesh::RasterizeValues(std::vector<size_t> size, const nb::ndarray<const double, nb::c_contig> &values) {
-
-    int nframes = (values.ndim() > 1) ? values.shape(1) : 1;
-    
-    // get mesh
-    kvl::AtlasMesh::ConstPointer constMesh = static_cast< const kvl::AtlasMesh* >( mesh );
-
-    // make value drawer
-    typedef kvl::AtlasMeshValueDrawer ValueDrawer;
-    ValueDrawer::Pointer valueDrawer = kvl::AtlasMeshValueDrawer::New();
-
-    // set image size
-    ValueDrawer::ImageType::SizeType imageSize;
-    for (int i = 0; i < 3; i++) imageSize[i] = size[i];
-    valueDrawer->SetRegions(imageSize, nframes);
-    
-    // set values and rasterize
-    valueDrawer->SetValues(values.data());
-    valueDrawer->Rasterize(mesh);
-
-    // copy to numpy array
-    double * const buffer = new double[size[0] * size[1] * size[2] * nframes];
-    double * data = buffer;
-    for (int frame = 0 ; frame < nframes ; frame++) {
-        itk::ImageRegionConstIterator<ValueDrawer::ImageType> it(valueDrawer->GetImage(), valueDrawer->GetImage()->GetBufferedRegion());
-        for ( ; !it.IsAtEnd(); ++it, ++data ) *data = it.Value()[frame];
+KvlSparsePriors *KvlMesh::RasterizePriors(const kvl::VoxelSelection &voxels) {
+    const size_t numberOfVoxels = voxels.GetNumberOfVoxels();
+    const size_t numberOfClasses = mesh->GetPointData()->Begin().Value().m_Alphas.Size();
+    if (numberOfClasses > 256) {
+        itkGenericExceptionMacro("sparse priors support at most 256 classes, not " << numberOfClasses);
     }
 
-    if (nframes > 1) size.push_back(nframes);
+    const auto table = kvl::TetrahedronTable::Get(mesh);
+    const auto alphas = kvl::TetrahedronAlphas::Get(mesh);
+    const auto &points = mesh->GetPoints()->CastToSTLConstContainer();
+    const auto forEachTetrahedronVoxels = [&](auto &&body) {
+        kvl::ParallelForBlocks(table->Size(), 256, [&](size_t, size_t first, size_t last) {
+            thread_local kvl::VoxelList coordinates;
+            thread_local std::vector<std::uint32_t> rows;
+            for (size_t t = first; t < last; t++) {
+                const auto &ids = table->m_Vertices[t];
+                const kvl::TetrahedronRasterizer rasterizer(points[ids[0]], points[ids[1]], points[ids[2]], points[ids[3]], voxels.GetSize());
+                const size_t candidates = rasterizer.CollectVoxels(voxels.GetSize(), coordinates);
+                rows.resize(std::max(rows.size(), candidates));
+                body(t, rasterizer, coordinates, rows.data(), voxels.Select(coordinates, candidates, rows.data()));
+            }
+        });
+    };
+
+    // Each voxel gets drawn from exactly one tetrahedron, which has the same classes for all of its voxels
+    kvl::SparsePriors priors;
+    priors.m_Offsets.assign(numberOfVoxels + 1, 0);
+    forEachTetrahedronVoxels([&](size_t t, const auto &, const auto &, const std::uint32_t *rows, size_t count) {
+        const std::uint32_t numberOfEntries = alphas->m_Offsets[t + 1] - alphas->m_Offsets[t];
+        for (size_t i = 0; i < count; i++) {
+            priors.m_Offsets[rows[i] + 1] = numberOfEntries;
+        }
+    });
+    std::uint64_t total = 0;
+    for (size_t row = 1; row <= numberOfVoxels; row++) {
+        total += priors.m_Offsets[row];
+        if (total > std::numeric_limits<std::uint32_t>::max()) {
+            itkGenericExceptionMacro("too many sparse prior entries");
+        }
+        priors.m_Offsets[row] = static_cast<std::uint32_t>(total);
+    }
+    priors.m_Classes.resize(total);
+    priors.m_Values.resize(total);
+
+    forEachTetrahedronVoxels([&](size_t t, const auto &rasterizer, const kvl::VoxelList &coordinates, const std::uint32_t *rows, size_t count) {
+        const std::uint32_t firstAlpha = alphas->m_Offsets[t];
+        const std::uint32_t numberOfEntries = alphas->m_Offsets[t + 1] - firstAlpha;
+        for (size_t i = 0; i < count; i++) {
+            double pi[4];
+            rasterizer.GetBarycentricCoordinates(coordinates.m_X[i], coordinates.m_Y[i], coordinates.m_Z[i], pi);
+            const std::uint32_t offset = priors.m_Offsets[rows[i]];
+            for (std::uint32_t a = 0; a < numberOfEntries; a++) {
+                const auto &vertexAlphas = alphas->m_Alphas[firstAlpha + a];
+                const double value = vertexAlphas[0] * pi[0] + vertexAlphas[1] * pi[1] + vertexAlphas[2] * pi[2] + vertexAlphas[3] * pi[3];
+                priors.m_Classes[offset + a] = static_cast<std::uint8_t>(alphas->m_Classes[firstAlpha + a]);
+                priors.m_Values[offset + a] = static_cast<float>(std::clamp(value, 0.0, 1.0));
+            }
+        }
+    });
+    return new KvlSparsePriors(std::move(priors));
+}
+
+template <typename TValue>
+NumpyArray<TValue> KvlMesh::RasterizeValues(std::vector<size_t> size, const nb::ndarray<const TValue, nb::c_contig> &values) {
+    const size_t numberOfFrames = (values.ndim() > 1) ? values.shape(1) : 1;
+    const size_t numberOfVoxels = size[0] * size[1] * size[2];
+    auto *buffer = allocateZeroedArray<TValue>(numberOfVoxels * numberOfFrames);
+    const auto table = kvl::TetrahedronTable::Get(mesh);
+    const TValue *nodeValues = values.data();
+
+    kvl::DrawMesh<TValue>(mesh, ToImageSize(size),
+        [&](size_t t, auto &channels) {
+            const auto &ids = table->m_Vertices[t];
+            for (size_t frame = 0; frame < numberOfFrames; frame++) {
+                const std::array<TValue, 4> frameValues{nodeValues[ids[0] * numberOfFrames + frame], nodeValues[ids[1] * numberOfFrames + frame],
+                                                        nodeValues[ids[2] * numberOfFrames + frame], nodeValues[ids[3] * numberOfFrames + frame]};
+                channels.push_back({frame, frameValues});
+            }
+        },
+        [&](size_t frame, long voxel, long count, double value, double step) {
+            TValue *row = buffer + frame * numberOfVoxels + voxel;
+            for (long i = 0; i < count; i++) {
+                row[i] = static_cast<TValue>(value + i * step);
+            }
+        });
+
+    if (numberOfFrames > 1) {
+        size.push_back(numberOfFrames);
+    }
     return createNumpyArrayFStyle(size, buffer);
 }
 
+template NumpyArray<float> KvlMesh::RasterizeValues<float>(std::vector<size_t>, const nb::ndarray<const float, nb::c_contig> &);
+template NumpyArray<double> KvlMesh::RasterizeValues<double>(std::vector<size_t>, const nb::ndarray<const double, nb::c_contig> &);
 
-NumpyArray<double> PointSetToNumpy(PointSetConstPointer points) {
-    const unsigned int numberOfNodes = points->Size();
-    auto *data = new double[numberOfNodes * XYZ_DIMENSIONS];
-    auto dataIterator = data;
-    for (auto pointsIterator = points->Begin(); pointsIterator != points->End(); ++pointsIterator) {
-        for (int xyzAxisSelector = 0; xyzAxisSelector < XYZ_DIMENSIONS; xyzAxisSelector++) {
-            *dataIterator++ = pointsIterator.Value()[xyzAxisSelector];
+kvl::AtlasMesh::PointsContainer::Pointer PointsFromNumpy(const Matrix &source) {
+    if (source.shape(1) != 3) {
+        itkGenericExceptionMacro("source points must have 3 coordinates not " << source.shape(1));
+    }
+    auto points = kvl::AtlasMesh::PointsContainer::New();
+    auto &values = points->CastToSTLContainer();
+    values.resize(source.shape(0));
+    for (size_t node = 0; node < values.size(); node++) {
+        for (int axis = 0; axis < 3; axis++) {
+            values[node][axis] = source(node, axis);
         }
     }
-    return createNumpyArrayCStyle({numberOfNodes, XYZ_DIMENSIONS}, data);
+    return points;
 }
-
-void CopyNumpyToPointSet(PointSetPointer points, const Matrix &source) {
-    const unsigned int currentNumberOfNodes = points->Size();
-    const unsigned int sourceNumberOfNodes = source.shape(0);
-    const unsigned int sourceXYZDimensions = source.shape(1);
-    if (sourceXYZDimensions != 3) {
-        itkGenericExceptionMacro("source points must have 3 coordinates not " << sourceXYZDimensions);
-    }
-    if (sourceNumberOfNodes != currentNumberOfNodes) {
-        itkGenericExceptionMacro(
-                "source point count of "
-                        << sourceNumberOfNodes
-                        << " not equal to mesh point count of "
-                        << currentNumberOfNodes
-        );
-    }
-    unsigned int pointIndex = 0;
-    for (auto pointsIterator = points->Begin(); pointsIterator != points->End(); ++pointsIterator, ++pointIndex) {
-        for (int xyzAxisSelector = 0; xyzAxisSelector < XYZ_DIMENSIONS; xyzAxisSelector++) {
-            pointsIterator.Value()[xyzAxisSelector] = source(pointIndex, xyzAxisSelector);
-        }
-    }
-}
-
-void CreatePointSetFromNumpy(PointSetPointer targetPoints, const Matrix &source) {
-
-    const unsigned int sourceNumberOfNodes = source.shape(0);
-    const unsigned int sourceXYZDimensions = source.shape(1);
-    if (sourceXYZDimensions != 3) {
-        itkGenericExceptionMacro("source points must have 3 coordinates not " << sourceXYZDimensions);
-    }
-    for (unsigned int pointIndex = 0; pointIndex < sourceNumberOfNodes; ++pointIndex) {
-        kvl::AtlasMesh::PointType  point;
-        for (int xyzAxisSelector = 0; xyzAxisSelector < XYZ_DIMENSIONS; xyzAxisSelector++) {
-            point[xyzAxisSelector] = source(pointIndex, xyzAxisSelector);
-        }
-        targetPoints->InsertElement( targetPoints->Size(), point );
-    }
-}
-
-NumpyArray<double> AlphasToNumpy(PointDataConstPointer alphas) {
-    const unsigned int numberOfNodes = alphas->Size();
-    const unsigned int numberOfLabels = alphas->Begin().Value().m_Alphas.Size();
-    auto *data = new double[numberOfNodes * numberOfLabels];
-    auto dataIterator = data;
-    for (auto alphasIterator = alphas->Begin(); alphasIterator != alphas->End(); ++alphasIterator) {
-        for (int label = 0; label < numberOfLabels; label++) {
-            *dataIterator++ = alphasIterator.Value().m_Alphas[label];
-        }
-    }
-    return createNumpyArrayCStyle({numberOfNodes, numberOfLabels}, data);
-}
-
-void CopyNumpyToPointDataSet(PointDataPointer destinationAlphas, const Matrix &source)
-{
-    const unsigned int currentNumberOfNodes = destinationAlphas->Size();
-    const unsigned int sourceNumberOfNodes = source.shape(0);
-    const unsigned int numberOfLabels = source.shape(1);
-    if (sourceNumberOfNodes != currentNumberOfNodes) {
-        itkGenericExceptionMacro(
-                "source data point count of "
-                        << sourceNumberOfNodes
-                        << " not equal to mesh point count of "
-                        << currentNumberOfNodes
-        );
-    }
-    if (numberOfLabels <= 0) {
-        itkGenericExceptionMacro("source data have positive number of labels not " << numberOfLabels);
-    }
-    unsigned int pointIndex = 0;
-    for (auto alphasIterator = destinationAlphas->Begin(); alphasIterator != destinationAlphas->End(); ++alphasIterator, ++pointIndex) {
-        kvl::AtlasAlphasType  alphas( numberOfLabels );
-        for (int label = 0; label < numberOfLabels; label++) {
-            alphas[label] = source(pointIndex, label);
-        }
-        alphasIterator.Value().m_Alphas = alphas;
-    }
-}
-
 
 KvlMesh* KvlMesh::GetSubmesh( const nb::ndarray<bool, nb::ndim<1>> &mask ) {
+    const auto &points = mesh->GetPoints()->CastToSTLConstContainer();
+    const auto &parameters = mesh->GetPointData()->CastToSTLConstContainer();
+    const auto &cells = mesh->GetCells()->CastToSTLConstContainer();
+    const auto &infos = mesh->GetCellData()->CastToSTLConstContainer();
+    if (points.size() != mask.shape(0)) {
+        itkGenericExceptionMacro("Number of nodes in mask not compatible with number of nodes in mesh ("
+                                 << mask.shape(0) << " vs. " << points.size() << ")");
+    }
 
-  const unsigned int  numberOfMeshNodes = mesh->GetPoints()->Size();
-  const unsigned int  maskNumberOfNodes = mask.shape( 0 );
-  if ( numberOfMeshNodes != maskNumberOfNodes )
-    {
-    itkGenericExceptionMacro( "Numbe of nodes in mask not compatible with number of nodes in mesh (" 
-                              << maskNumberOfNodes << " vs. " << numberOfMeshNodes << ")" );
+    // All the tetrahedra attached to a node in the mask are part of the submesh. Their other nodes have
+    // to be part of it as well, but those are immobile because not all their tetrahedra are there.
+    std::vector<char> isIncluded(points.size());
+    for (size_t node = 0; node < points.size(); node++) {
+        isIncluded[node] = mask(node);
     }
-    
-  // Collect a list of points that the mask indicates should be included    
-  std::set< kvl::AtlasMesh::PointIdentifier >  initialPointIds;
-  int  pointNumber = 0;
-  for ( auto it = mesh->GetPoints()->Begin(); it != mesh->GetPoints()->End(); 
-        ++it, ++pointNumber ) 
-    {
-    if ( mask( pointNumber ) )
-      {
-      initialPointIds.insert( it.Index() );
-      }
-    }
-    
-  
-  // Build a list of tetrahedra that are attached to these nodes. At the same
-  // time, create a simple lookup table to converts the original cellIds into
-  // new cellIds (without gaps) in our new mesh 
-  std::map< kvl::AtlasMesh::CellIdentifier, int >  tetIdLookupTable;
-  mesh->BuildCellLinks();
-  const kvl::AtlasMesh::CellLinksContainer::ConstPointer  cellLinks = mesh->GetCellLinks();
-  for ( auto pointIt = initialPointIds.begin(); pointIt != initialPointIds.end(); ++pointIt )
-    {
-    // Loop over all the tetrahedra attached to this point  
-    const std::set< kvl::AtlasMesh::CellIdentifier >&  cells 
-                                                       = cellLinks->ElementAt( *pointIt );
-    for ( auto cellIt = cells.begin(); cellIt != cells.end(); ++cellIt )
-      {
-      //  
-      const kvl::AtlasMesh::CellIdentifier  cellId = *cellIt;
-      const kvl::AtlasMesh::CellType*  cell = mesh->GetCells()->ElementAt( cellId );
-      if ( cell->GetType() != kvl::AtlasMesh::CellType::TETRAHEDRON_CELL )
-        {
-        //  
-        continue;  
+    std::vector<size_t> tetrahedra;
+    std::vector<char> isMobile(isIncluded);
+    for (size_t cellNumber = 0; cellNumber < cells.size(); cellNumber++) {
+        const auto *cell = cells[cellNumber];
+        if (cell->GetType() != kvl::AtlasMesh::CellType::TETRAHEDRON_CELL) {
+            continue;
         }
-        
-      // OK, we're having a tetrahedron. Add it to our list if not already there
-      if ( tetIdLookupTable.find( cellId ) == tetIdLookupTable.end() )
-        {
-        const int  counter = tetIdLookupTable.size();
-        tetIdLookupTable[ cellId ] = counter;
+        const auto *ids = cell->PointIdsBegin();
+        if (isMobile[ids[0]] || isMobile[ids[1]] || isMobile[ids[2]] || isMobile[ids[3]]) {
+            tetrahedra.push_back(cellNumber);
+            for (int vertex = 0; vertex < 4; vertex++) {
+                isIncluded[ids[vertex]] = true;
+            }
         }
-      
-      } // End loop over cells/tets
-  
-    } // End loop over points
-  
+    }
 
-  // The tetrahedra will have extra points (not in the original mask) attached to them.
-  // These should also be part of our new mesh.
-  std::set< kvl::AtlasMesh::PointIdentifier >  extraPointIds;
-  for ( auto tetIt = tetIdLookupTable.begin(); tetIt != tetIdLookupTable.end(); ++tetIt )
-    {
-    //  
-    const kvl::AtlasMesh::CellType*  tet = mesh->GetCells()->ElementAt( tetIt->first );
-  
-  
-    // Loop over all points in tet
-    for ( auto pit = tet->PointIdsBegin(); pit != tet->PointIdsEnd(); ++pit )
-      {
-      const kvl::AtlasMesh::PointIdentifier  pointId = *pit;
-        
-      if ( initialPointIds.find( pointId ) == initialPointIds.end() )
-        {
-        // Found a new, extra point  
-        extraPointIds.insert( pointId );
+    // Numbering in order of the original ids keeps the ascending vertex order within tetrahedra consistent
+    constexpr std::uint32_t notIncluded = ~std::uint32_t(0);
+    std::vector<std::uint32_t> newIds(points.size(), notIncluded);
+    auto subPoints = kvl::AtlasMesh::PointsContainer::New();
+    auto subPointData = kvl::AtlasMesh::PointDataContainer::New();
+    auto &subPointValues = subPoints->CastToSTLContainer();
+    auto &subParameters = subPointData->CastToSTLContainer();
+    for (size_t node = 0; node < points.size(); node++) {
+        if (isIncluded[node]) {
+            newIds[node] = static_cast<std::uint32_t>(subPointValues.size());
+            subPointValues.push_back(points[node]);
+            subParameters.push_back(parameters[node]);
+            if (!isMobile[node]) {
+                subParameters.back().m_CanMoveX = false;
+                subParameters.back().m_CanMoveY = false;
+                subParameters.back().m_CanMoveZ = false;
+            }
         }
-      } // End loop over all points in tet
-      
-    } // End loop over all tets  
-    
-    
-  // Build a look-up table converting the pointIds of all the relevant points in the 
-  // original mesh into a new pointId numbering system (without gaps) in our new mesh.
-  std::map< kvl::AtlasMesh::PointIdentifier, int >  pointIdLookupTable;
-  std::set< kvl::AtlasMesh::PointIdentifier >  mergedPointIds( initialPointIds );
-  mergedPointIds.insert( extraPointIds.begin(), extraPointIds.end() );
-  for ( auto it = mergedPointIds.begin(); it != mergedPointIds.end(); ++it )
-    {
-    const int  counter = pointIdLookupTable.size();
-    pointIdLookupTable[ *it ] = counter;
+
+        // The original mask doesn't have the extra points in it yet -- add back as feedback to the user
+        mask(node) = isIncluded[node];
     }
-  
-  
-  // Copy points and pointData   
-  kvl::AtlasMesh::PointsContainer::Pointer  subPoints =  kvl::AtlasMesh::PointsContainer::New();
-  kvl::AtlasMesh::PointDataContainer::Pointer  subPointData 
-                                                      = kvl::AtlasMesh::PointDataContainer::New();
-  for ( auto pointIt = pointIdLookupTable.begin(); pointIt != pointIdLookupTable.end(); ++pointIt )
-    {
-    subPoints->InsertElement( pointIt->second, mesh->GetPoints()->ElementAt( pointIt->first ) );
-    subPointData->InsertElement( pointIt->second, mesh->GetPointData()->ElementAt( pointIt->first ) );
+
+    using TetrahedronCell = itk::TetrahedronCell<kvl::AtlasMesh::CellType>;
+    auto subCells = kvl::AtlasMesh::CellsContainer::New();
+    auto subCellData = kvl::AtlasMesh::CellDataContainer::New();
+    auto &subCellValues = subCells->CastToSTLContainer();
+    auto &subInfos = subCellData->CastToSTLContainer();
+    subCellValues.reserve(tetrahedra.size());
+    subInfos.reserve(tetrahedra.size());
+    for (const size_t cellNumber : tetrahedra) {
+        const auto *ids = cells[cellNumber]->PointIdsBegin();
+        auto *newCell = new TetrahedronCell;
+        for (int vertex = 0; vertex < 4; vertex++) {
+            newCell->SetPointId(vertex, newIds[ids[vertex]]);
+        }
+        subCellValues.push_back(newCell);
+        subInfos.push_back(infos[cellNumber]);
     }
-    
-    
-  // Same for cells and cellData
-  kvl::AtlasMesh::CellsContainer::Pointer  subCells = kvl::AtlasMesh::CellsContainer::New();
-  kvl::AtlasMesh::CellDataContainer::Pointer  subCellData = kvl::AtlasMesh::CellDataContainer::New();
-  for ( auto tetIt = tetIdLookupTable.begin(); tetIt != tetIdLookupTable.end(); ++tetIt )
-    {
-    // Create new tet cell  
-    typedef itk::TetrahedronCell< kvl::AtlasMesh::CellType >  TetrahedronCell;
-    kvl::AtlasMesh::CellAutoPointer  newCell;
-    newCell.TakeOwnership( new TetrahedronCell );
-    const kvl::AtlasMesh::CellType*  tet = mesh->GetCells()->ElementAt( tetIt->first );
 
-    int  localId = 0;
-    for ( auto pit = tet->PointIdsBegin(); pit != tet->PointIdsEnd(); ++pit, ++localId )
-      {
-      const kvl::AtlasMesh::PointIdentifier  pointId = *pit;
-      newCell->SetPointId( localId, pointIdLookupTable[ pointId ] );
-      }
-
-    // Insert new cell  
-    subCells->InsertElement( tetIt->second, newCell.ReleaseOwnership() );
-  
-    // Also copy cell data
-    subCellData->InsertElement( tetIt->second, mesh->GetCellData()->ElementAt( tetIt->first ) );
-
-    } // End loop over tets
-  
-  
-  // Last but not least: the extra points introduced because they are part of boundary tets
-  // need to be set to immobile. Finding them is easy because their pointNumber exceeds the
-  // original number of points
-  for ( auto pointIt = extraPointIds.begin(); pointIt != extraPointIds.end(); ++pointIt )
-    {
-    const int  pointNumber = pointIdLookupTable[ *pointIt ];  
-    subPointData->ElementAt( pointNumber ).m_CanMoveX = false;
-    subPointData->ElementAt( pointNumber ).m_CanMoveY = false;
-    subPointData->ElementAt( pointNumber ).m_CanMoveZ = false;
-    }  
-  
-  
-  // The original mask will not yet have the extra points in it -- add back as
-  // feedback to the user
-  pointNumber = 0;
-  for ( auto it = mesh->GetPoints()->Begin(); it != mesh->GetPoints()->End(); 
-        ++it, ++pointNumber ) 
-    {
-    if ( pointIdLookupTable.find( it.Index() ) != pointIdLookupTable.end() )
-      {
-      mask( pointNumber ) = true;
-      }
-    }
-  
-  
-  // Finally, create a mesh
-  kvl::AtlasMesh::Pointer  subMesh = kvl::AtlasMesh::New();
-  subMesh->SetPoints( subPoints );
-  subMesh->SetPointData( subPointData );
-  subMesh->SetCells( subCells );
-  subMesh->SetCellData( subCellData );
-
-
-  //
-  kvl::AtlasMesh::ConstPointer  tmp = subMesh.GetPointer();
-  return new KvlMesh( tmp );
-  
+    kvl::AtlasMesh::Pointer subMesh = kvl::AtlasMesh::New();
+    subMesh->SetPoints(subPoints);
+    subMesh->SetPointData(subPointData);
+    subMesh->SetCells(subCells);
+    subMesh->SetCellData(subCellData);
+    return new KvlMesh(subMesh.GetPointer());
 }
-

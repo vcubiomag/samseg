@@ -1,6 +1,5 @@
 #include "pyKvlTransform.h"
 
-
 KvlTransform::KvlTransform(const nb::ndarray<const double, nb::shape<4, 4>, nb::f_contig> &transformMatrix) {
     m_transform = TransformType::New();
     TransformType::ParametersType  parameters( 12 );

@@ -21,12 +21,13 @@ static TransformPointer ImageToWorldTransform(const itk::ImageBase<3> *image) {
     return transform;
 }
 
-NumpyArray<float> KvlImage::image_to_numpy(ImagePointer image) {
-    auto region = image->GetBufferedRegion();
-    auto shape = region.GetSize();
-    auto* const buffer = new float[region.GetNumberOfPixels()];
-    std::copy_n(image->GetBufferPointer(), region.GetNumberOfPixels(), buffer);
-    return createNumpyArrayFStyle({shape[0], shape[1], shape[2]}, buffer);
+template <typename T>
+NumpyArray<T> KvlImage::image_to_numpy(ImagePointer image) {
+    const auto size = image->GetBufferedRegion().GetSize();
+    const std::array<size_t, 3> shape{size[0], size[1], size[2]};
+    float *buffer = image->GetBufferPointer();
+    nb::capsule owner(new ImagePointer(std::move(image)), [](void *held) noexcept { delete static_cast<ImagePointer *>(held); });
+    return NumpyArray<T>(buffer, 3, shape.data(), owner, nullptr, nb::dtype<T>(), nb::device::cpu::value, 0, 'F');
 }
 
 ImagePointer KvlImage::numpy_to_image(const ImageBuffer &buffer) {
@@ -53,7 +54,11 @@ KvlImage::KvlImage(const std::string &imageFileName) {
 }
 
 KvlImage::KvlImage(const std::string &imageFileName, const std::string &boundingFileName) {
-    ImagePointer image = itk::ReadImage<ImageType>(imageFileName);
+    // Only the pixel data of the cropped region gets read from the file
+    auto reader = itk::ImageFileReader<ImageType>::New();
+    reader->SetFileName( imageFileName );
+    reader->UpdateOutputInformation();
+    const ImageType *image = reader->GetOutput();
 
     auto boundingReader = itk::ImageFileReader<ImageType>::New();
     boundingReader->SetFileName( boundingFileName );
@@ -89,7 +94,7 @@ KvlImage::KvlImage(const std::string &imageFileName, const std::string &bounding
     for ( int i = 0; i < 3; i++ ) {
         const int  start = std::max( static_cast< int >( minimum[ i ] ), 0 );
         const int  last = std::min( static_cast< long >( maximum[ i ] + 1 ),
-                                    static_cast< long >( image->GetBufferedRegion().GetSize()[ i ] ) - 1 );
+                                    static_cast< long >( image->GetLargestPossibleRegion().GetSize()[ i ] ) - 1 );
         region.SetIndex( i, start );
         region.SetSize( i, last - start + 1 );
         translation[ i ] = -start;
@@ -97,7 +102,7 @@ KvlImage::KvlImage(const std::string &imageFileName, const std::string &bounding
     }
 
     auto cropper = itk::RegionOfInterestImageFilter<ImageType, ImageType>::New();
-    cropper->SetInput( image );
+    cropper->SetInput( reader->GetOutput() );
     cropper->SetRegionOfInterest( region );
     cropper->Update();
     m_image = cropper->GetOutput();
@@ -121,8 +126,9 @@ KvlTransform KvlImage::GetTransform() const {
     return KvlTransform(m_transform);
 }
 
-NumpyArray<float> KvlImage::GetImageBuffer() const {
-    return image_to_numpy(m_image);
+NumpyArray<const float> KvlImage::GetImageBuffer() const {
+    // A view of the image rather than a copy, so read-only
+    return image_to_numpy<const float>(m_image);
 }
 
 void KvlImage::Write(const std::string &fileName, const KvlTransform &transform) const {
@@ -162,9 +168,17 @@ void KvlImage::Write(const std::string &fileName, const KvlTransform &transform)
 NumpyArray<float> KvlImage::smoothImageBuffer(const ImageBuffer &imageBuffer, const std::vector<double> &sigmas)
 {
     auto smoother = itk::DiscreteGaussianImageFilter<ImageType, ImageType>::New();
-    smoother->SetInput( numpy_to_image(imageBuffer) );
+    // The input only gets read, so it can stay in the memory of the numpy array
+    ImageType::SizeType  size;
+    for ( int i = 0; i < 3; i++ ) {
+        size[ i ] = imageBuffer.shape( i );
+    }
+    ImagePointer input = ImageType::New();
+    input->SetRegions( size );
+    input->GetPixelContainer()->SetImportPointer( const_cast< float * >( imageBuffer.data() ), size[ 0 ] * size[ 1 ] * size[ 2 ], false );
+    smoother->SetInput( input );
     smoother->SetMaximumError( 0.1 );
-    smoother->SetUseImageSpacingOff();
+    smoother->UseImageSpacingOff();
     double  variances[ 3 ];
     for ( int i = 0; i < 3; i++ )
     {
@@ -172,5 +186,6 @@ NumpyArray<float> KvlImage::smoothImageBuffer(const ImageBuffer &imageBuffer, co
     }
     smoother->SetVariance( variances );
     smoother->Update();
-    return image_to_numpy(smoother->GetOutput());
+    ImagePointer smoothed = smoother->GetOutput();
+    return image_to_numpy<float>(std::move(smoothed));
 }

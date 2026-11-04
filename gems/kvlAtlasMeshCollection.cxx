@@ -1,843 +1,588 @@
 #include "kvlAtlasMeshCollection.h"
 
-#include <sstream>
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <filesystem>
+#include <limits>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <type_traits>
+
 #include "itk_zlib.h"
-
-#include "vnl/vnl_inverse.h"
-#include "vnl/vnl_matrix_fixed.h"
-
-
+#include "itkTetrahedronCell.h"
 
 namespace kvl
 {
 
-
-//
-//
-//
-AtlasMeshCollection
-::AtlasMeshCollection()
+namespace
 {
-  m_PointParameters = 0;
-  m_Cells = 0;
-  m_ReferenceTetrahedronInfos = 0;
-  m_ReferencePosition = 0;
-  m_K = 10;
 
-  
+constexpr std::uint32_t  unknownId = std::numeric_limits< std::uint32_t >::max();
+
+// Reads the whitespace-separated tokens of an atlas file
+class TokenReader
+{
+public:
+  explicit TokenReader( std::string_view text ) : m_Text( text ) {}
+
+  std::string_view NextToken()
+  {
+    const std::size_t  begin = m_Text.find_first_not_of( " \t\r\n" );
+    if ( begin == std::string_view::npos )
+      {
+      itkGenericExceptionMacro( "Unexpected end of mesh collection file" );
+      }
+    m_Text.remove_prefix( begin );
+    const std::size_t  end = std::min( m_Text.find_first_of( " \t\r\n" ), m_Text.size() );
+    const std::string_view  token = m_Text.substr( 0, end );
+    m_Text.remove_prefix( end );
+    return token;
+  }
+
+  template< typename T >
+  T Next()
+  {
+    const std::string_view  token = this->NextToken();
+    T  value{};
+    const auto  [ end, error ] = std::from_chars( token.data(), token.data() + token.size(), value );
+    if constexpr ( std::is_floating_point_v< T > )
+      {
+      // Values too tiny to represent are zero for our purposes
+      if ( error == std::errc::result_out_of_range )
+        {
+        return T( 0 );
+        }
+      }
+    if ( error != std::errc() )
+      {
+      itkGenericExceptionMacro( "Could not parse number from: " << std::string( token ) );
+      }
+    return value;
+  }
+
+  void SkipPast( char character )
+  {
+    const std::size_t  position = m_Text.find( character );
+    if ( position == std::string_view::npos )
+      {
+      itkGenericExceptionMacro( "Unexpected end of mesh collection file" );
+      }
+    m_Text.remove_prefix( position + 1 );
+  }
+
+  // Skips a line consisting of only text, starting from the end of the previous one
+  void SkipTextLine()
+  {
+    this->NextToken();
+    this->SkipPast( '\n' );
+  }
+
+private:
+  std::string_view  m_Text;
+};
+
+bool ReadDecompressed( const char* fileName, std::string& contents )
+{
+  // gzread also reads uncompressed files
+  gzFile  file = gzopen( fileName, "rb" );
+  if ( !file )
+    {
+    return false;
+    }
+
+  gzbuffer( file, 1 << 20 );
+  constexpr std::size_t  chunkSize = 1 << 24;
+  std::size_t  size = 0;
+  int  numberOfBytesRead = 0;
+  do
+    {
+    size += numberOfBytesRead;
+    contents.resize( size + chunkSize );
+    numberOfBytesRead = gzread( file, contents.data() + size, chunkSize );
+    }
+  while ( numberOfBytesRead > 0 );
+  gzclose( file );
+  contents.resize( size );
+  return numberOfBytesRead == 0;
 }
 
+// An atlas file as read from disk. A run reads the same few files many times, for each of which inflating and parsing
+// hundreds of megabytes of text is by far the most expensive part.
+struct ParsedAtlas
+{
+  std::vector< AtlasMesh::PointType >  m_ReferencePosition;
+  std::vector< std::vector< AtlasMesh::PointType > >  m_Positions;
+  std::vector< std::array< std::uint32_t, 4 > >  m_Tetrahedra;
+  std::array< std::vector< std::uint32_t >, 3 >  m_LowerDimensionalCells;
+  std::vector< float >  m_Alphas;
+  std::vector< std::uint8_t >  m_Flags;
+  std::size_t  m_NumberOfLabels = 0;
+  double  m_K = 0;
+};
 
+std::shared_ptr< const ParsedAtlas > ParseAtlas( const std::string& contents )
+{
+  auto  parsed = std::make_shared< ParsedAtlas >();
+  TokenReader  reader( contents );
 
-//
-//
-//
+  const auto  readCount =
+    [ & ]()
+      {
+      reader.SkipPast( ':' );
+      return reader.Next< std::uint32_t >();
+      };
+  const std::uint32_t  numberOfPoints = readCount();
+  const std::uint32_t  numberOfCells = readCount();
+  const std::uint32_t  numberOfLabels = readCount();
+  const std::uint32_t  numberOfMeshes = readCount();
+  reader.SkipPast( '\n' );
+  parsed->m_NumberOfLabels = numberOfLabels;
+
+  const auto  readPoint =
+    [ & ]()
+      {
+      AtlasMesh::PointType  point;
+      for ( int axis = 0; axis < 3; axis++ )
+        {
+        point[ axis ] = reader.Next< double >();
+        }
+      return point;
+      };
+
+  // Node ids in a file can have gaps, which the rest of the code doesn't allow
+  std::vector< std::uint32_t >  compressedIds;
+  reader.SkipTextLine();
+  parsed->m_ReferencePosition.resize( numberOfPoints );
+  for ( std::uint32_t pointNumber = 0; pointNumber < numberOfPoints; pointNumber++ )
+    {
+    const std::uint32_t  id = reader.Next< std::uint32_t >();
+    if ( id >= compressedIds.size() )
+      {
+      compressedIds.resize( std::max< std::size_t >( id + 1, numberOfPoints ), unknownId );
+      }
+    compressedIds[ id ] = pointNumber;
+    parsed->m_ReferencePosition[ pointNumber ] = readPoint();
+    }
+
+  reader.SkipPast( ':' );
+  parsed->m_K = reader.Next< double >();
+  reader.SkipPast( '\n' );
+
+  parsed->m_Positions.resize( numberOfMeshes );
+  for ( auto& points : parsed->m_Positions )
+    {
+    reader.SkipTextLine();
+    points.resize( numberOfPoints );
+    for ( std::uint32_t pointNumber = 0; pointNumber < numberOfPoints; pointNumber++ )
+      {
+      const std::uint32_t  id = compressedIds[ reader.Next< std::uint32_t >() ];
+      points[ id ] = readPoint();
+      }
+    }
+
+  reader.SkipTextLine();
+  for ( std::uint32_t cellNumber = 0; cellNumber < numberOfCells; cellNumber++ )
+    {
+    reader.NextToken();
+    const std::string_view  cellType = reader.NextToken();
+    const int  numberOfCellPoints = ( cellType == "VERTEX" ) ? 1 : ( cellType == "LINE" ) ? 2 : ( cellType == "TRIANGLE" ) ? 3 : 4;
+    if ( numberOfCellPoints < 4 )
+      {
+      auto&  ids = parsed->m_LowerDimensionalCells[ numberOfCellPoints - 1 ];
+      for ( int point = 0; point < numberOfCellPoints; point++ )
+        {
+        ids.push_back( compressedIds[ reader.Next< std::uint32_t >() ] );
+        }
+      }
+    else
+      {
+      auto&  ids = parsed->m_Tetrahedra.emplace_back();
+      for ( auto& id : ids )
+        {
+        id = compressedIds[ reader.Next< std::uint32_t >() ];
+        }
+      }
+    }
+
+  reader.SkipTextLine();
+  parsed->m_Alphas.resize( std::size_t( numberOfPoints ) * numberOfLabels );
+  parsed->m_Flags.resize( numberOfPoints );
+  for ( std::uint32_t pointNumber = 0; pointNumber < numberOfPoints; pointNumber++ )
+    {
+    const std::uint32_t  node = compressedIds[ reader.Next< std::uint32_t >() ];
+    float*  alphas = parsed->m_Alphas.data() + std::size_t( node ) * numberOfLabels;
+    for ( std::uint32_t labelNumber = 0; labelNumber < numberOfLabels; labelNumber++ )
+      {
+      // Subnormal alphas are noise, and would only make the atlas less sparse
+      const float  alpha = reader.Next< float >();
+      alphas[ labelNumber ] = ( std::abs( alpha ) < std::numeric_limits< float >::min() ) ? 0.0f : alpha;
+      }
+    std::uint8_t  flags = 0;
+    for ( int flag = 0; flag < 4; flag++ )
+      {
+      flags |= static_cast< std::uint8_t >( reader.NextToken() == "true" ) << flag;
+      }
+    parsed->m_Flags[ node ] = flags;
+    }
+
+  return parsed;
+}
+
+// Returns null if the file can't be read
+std::shared_ptr< const ParsedAtlas > GetParsedAtlas( const char* fileName )
+{
+  std::error_code  error;
+  std::filesystem::path  path( fileName );
+  if ( !std::filesystem::exists( path, error ) )
+    {
+    path += ".gz";
+    }
+  const auto  modificationTime = std::filesystem::last_write_time( path, error );
+  if ( error )
+    {
+    return nullptr;
+    }
+  const auto  fileSize = std::filesystem::file_size( path, error );
+
+  struct Entry
+  {
+    std::filesystem::path  m_Path;
+    std::filesystem::file_time_type  m_ModificationTime;
+    std::uintmax_t  m_FileSize;
+    std::shared_ptr< const ParsedAtlas >  m_Atlas;
+  };
+  static std::mutex  mutex;
+  static std::list< Entry >  cache; // Most recently used first
+  constexpr std::size_t  cacheSize = 3;
+
+  const std::lock_guard< std::mutex >  lock( mutex );
+  const auto  match = std::find_if( cache.begin(), cache.end(),
+    [ & ]( const Entry& entry )
+      {
+      return entry.m_Path == path && entry.m_ModificationTime == modificationTime && entry.m_FileSize == fileSize;
+      } );
+  if ( match != cache.end() )
+    {
+    cache.splice( cache.begin(), cache, match );
+    return cache.front().m_Atlas;
+    }
+
+  std::string  contents;
+  if ( !ReadDecompressed( path.c_str(), contents ) )
+    {
+    return nullptr;
+    }
+  auto  atlas = ParseAtlas( contents );
+  cache.push_front( { path, modificationTime, fileSize, atlas } );
+  if ( cache.size() > cacheSize )
+    {
+    cache.pop_back();
+    }
+  return atlas;
+}
+
+template< typename TValue >
+void AppendNumber( std::string& out, TValue value )
+{
+  char  buffer[ 32 ];
+  std::to_chars_result  result;
+  if constexpr ( std::is_floating_point_v< TValue > )
+    {
+    result = std::to_chars( buffer, buffer + sizeof( buffer ), value, std::chars_format::general, 6 );
+    }
+  else
+    {
+    result = std::to_chars( buffer, buffer + sizeof( buffer ), value );
+    }
+  out.append( buffer, result.ptr );
+}
+
+template< typename... TPieces >
+void Append( std::string& out, const TPieces&... pieces )
+{
+  const auto  appendPiece =
+    [ &out ]( const auto& piece )
+      {
+      if constexpr ( std::is_arithmetic_v< std::decay_t< decltype( piece ) > > )
+        {
+        AppendNumber( out, piece );
+        }
+      else
+        {
+        out += piece;
+        }
+      };
+  ( appendPiece( pieces ), ... );
+}
+
+void AppendPositions( std::string& out, const AtlasMesh::PointsContainer* position )
+{
+  const auto&  points = position->CastToSTLConstContainer();
+  for ( std::size_t node = 0; node < points.size(); node++ )
+    {
+    Append( out, "   ", node, "  ", points[ node ][ 0 ], "  ", points[ node ][ 1 ], "  ", points[ node ][ 2 ], "\n" );
+    }
+}
+
+} // end anonymous namespace
+
 AtlasMeshCollection
 ::~AtlasMeshCollection()
 {
-
-  // Clean up cells if no-one is using them anymore. First clear the cached meshes,
-  // so that we don't accidentally think someone else is still using the cells.
-  m_Meshes.clear();
-  if ( m_Cells )
-    {
-    if ( m_Cells->GetReferenceCount() == 1 ) 
-      {
-      
-      AtlasMesh::CellsContainer::Iterator cellIt  = m_Cells->Begin();
-      while( cellIt != m_Cells->End() )
-        {
-        delete cellIt.Value();
-        ++cellIt; 
-        }
-      
-      }
-         
-    }
-
+  this->ReleaseCells();
 }
 
-
-
-
-//
-//
-//
-void 
+void
 AtlasMeshCollection
-::PrintSelf( std::ostream& os, itk::Indent indent ) const
+::ReleaseCells()
 {
-
-
-
+  // A mesh still holding on to the cells deletes them itself when it goes
+  if ( m_Cells && m_Cells->GetReferenceCount() == 1 )
+    {
+    for ( const auto* cell : m_Cells->CastToSTLConstContainer() )
+      {
+      delete cell;
+      }
+    }
+  m_Cells = nullptr;
 }
 
-//
-//
-// 
 AtlasMesh::ConstPointer
 AtlasMeshCollection
 ::GetReferenceMesh() const
 {
-  // Construct an atlas mesh
   AtlasMesh::Pointer  mesh = AtlasMesh::New();
   mesh->SetPoints( m_ReferencePosition );
   mesh->SetCells( m_Cells );
   mesh->SetPointData( m_PointParameters );
   mesh->SetCellData( const_cast< CellDataContainerType* >( this->GetReferenceTetrahedronInfos() ) );
-
   return mesh.GetPointer();
 }
 
-//
-//
-//
-/*!
-  \fn const AtlasMeshCollection::CellDataContainerType* AtlasMeshCollection::GetReferenceTetrahedronInfos()
-  \brief Returns a pointer to the m_ReferenceTetrahedronInfos private
-  member. If the priv member is NULL, then computes the volume and matrix inverse.
- */
 const AtlasMeshCollection::CellDataContainerType*
 AtlasMeshCollection
 ::GetReferenceTetrahedronInfos() const
 {
-  if ( !m_ReferenceTetrahedronInfos )
+  if ( m_ReferenceTetrahedronInfos )
     {
-    // Calculate the tetrahedron volume parameters
-    //std::cout << "Calculating the tetrahedron volume parameters...";
-    m_ReferenceTetrahedronInfos = CellDataContainerType::New();
-    for ( AtlasMesh::CellsContainer::Iterator cellIt = m_Cells->Begin();
-          cellIt != m_Cells->End();
-          ++cellIt )
-      {
-      AtlasMesh::CellType*  cell = cellIt.Value();
-    
-      if( cell->GetType() == AtlasMesh::CellType::TETRAHEDRON_CELL )
-        {
-        // Create info structure and fill in all the fields one by one
-        ReferenceTetrahedronInfo  info;
+    return m_ReferenceTetrahedronInfos;
+    }
 
-        // Retrieve the reference positions of the vertices
-        AtlasMesh::CellType::PointIdIterator  pit = cell->PointIdsBegin();
-        const double x0 = m_ReferencePosition->ElementAt( *pit )[ 0 ];
-        const double y0 = m_ReferencePosition->ElementAt( *pit )[ 1 ];
-        const double z0 = m_ReferencePosition->ElementAt( *pit )[ 2 ];
-        ++pit;
-        const double x1 = m_ReferencePosition->ElementAt( *pit )[ 0 ];
-        const double y1 = m_ReferencePosition->ElementAt( *pit )[ 1 ];
-        const double z1 = m_ReferencePosition->ElementAt( *pit )[ 2 ];
-        ++pit;
-        const double x2 = m_ReferencePosition->ElementAt( *pit )[ 0 ];
-        const double y2 = m_ReferencePosition->ElementAt( *pit )[ 1 ];
-        const double z2 = m_ReferencePosition->ElementAt( *pit )[ 2 ];
-        ++pit;
-        const double x3 = m_ReferencePosition->ElementAt( *pit )[ 0 ];
-        const double y3 = m_ReferencePosition->ElementAt( *pit )[ 1 ];
-        const double z3 = m_ReferencePosition->ElementAt( *pit )[ 2 ];
+  m_ReferenceTetrahedronInfos = CellDataContainerType::New();
+  const auto&  cells = m_Cells->CastToSTLConstContainer();
+  auto&  infos = m_ReferenceTetrahedronInfos->CastToSTLContainer();
+  infos.resize( cells.size() );
+  const auto&  positions = m_ReferencePosition->CastToSTLConstContainer();
+  for ( std::size_t cellNumber = 0; cellNumber < cells.size(); cellNumber++ )
+    {
+    const auto*  pointIds = cells[ cellNumber ]->PointIdsBegin();
+    const auto&  p0 = positions[ pointIds[ 0 ] ];
+    const auto&  p1 = positions[ pointIds[ 1 ] ];
+    const auto&  p2 = positions[ pointIds[ 2 ] ];
+    const auto&  p3 = positions[ pointIds[ 3 ] ];
 
+    // Lambda is the Jacobian of the transform from a standardized tetrahedron, which has volume 1/6, to the
+    // tetrahedron in reference position. Its inverse has what's needed of inv( [ p0 p1 p2 p3; 1 1 1 1 ] ): the
+    // last three rows, with the first row making the columns sum to zero.
+    const double  a = p1[ 0 ] - p0[ 0 ], b = p2[ 0 ] - p0[ 0 ], c = p3[ 0 ] - p0[ 0 ];
+    const double  d = p1[ 1 ] - p0[ 1 ], e = p2[ 1 ] - p0[ 1 ], f = p3[ 1 ] - p0[ 1 ];
+    const double  g = p1[ 2 ] - p0[ 2 ], h = p2[ 2 ] - p0[ 2 ], i = p3[ 2 ] - p0[ 2 ];
+    const double  A = e * i - f * h, B = f * g - d * i, C = d * h - e * g;
+    const double  determinant = a * A + b * B + c * C;
+    const double  inverse = 1.0 / determinant;
 
-        // Calculate the volume of the tetrahedron in reference position. Lambda is the Jacobian of
-        // the transform from a standarizedized tetrahedron, which has volume 1/6, to the tethrahedron
-        // in reference position
-        const double  lambda11 = -x0 + x1;
-        const double  lambda21 = -y0 + y1;
-        const double  lambda31 = -z0 + z1;
-        const double  lambda12 = -x0 + x2;
-        const double  lambda22 = -y0 + y2;
-        const double  lambda32 = -z0 + z2;
-        const double  lambda13 = -x0 + x3;
-        const double  lambda23 = -y0 + y3;
-        const double  lambda33 = -z0 + z3;
-        const double referenceVolume = ( lambda11 * ( lambda22*lambda33 - lambda32*lambda23 )
-                                      - lambda12 * ( lambda21*lambda33 - lambda31*lambda23 )
-                                      + lambda13 * ( lambda21*lambda32 - lambda31*lambda22 ) ) / 6;
-
-        info.m_ReferenceVolumeTimesK = m_K * referenceVolume;
-
-        // Let's precalculate inv( [ p0 p1 p2 p3; 1 1 1 1 ] ) and call it Z
-        vnl_matrix_fixed< double, 4, 4 >  referenceMatrix;
-        referenceMatrix.put( 0, 0, x0 );
-        referenceMatrix.put( 1, 0, y0 );
-        referenceMatrix.put( 2, 0, z0 );
-        referenceMatrix.put( 3, 0, 1.0f );
-
-        referenceMatrix.put( 0, 1, x1 );
-        referenceMatrix.put( 1, 1, y1 );
-        referenceMatrix.put( 2, 1, z1 );
-        referenceMatrix.put( 3, 1, 1.0f );
-
-        referenceMatrix.put( 0, 2, x2 );
-        referenceMatrix.put( 1, 2, y2 );
-        referenceMatrix.put( 2, 2, z2 );
-        referenceMatrix.put( 3, 2, 1.0f );
-
-        referenceMatrix.put( 0, 3, x3 );
-        referenceMatrix.put( 1, 3, y3 );
-        referenceMatrix.put( 2, 3, z3 );
-        referenceMatrix.put( 3, 3, 1.0f );
-
-	// DNG: might be faster to have a dedicated 4x4 inverse, if not there already
-        vnl_matrix_fixed< double, 4, 4 >  inverseReferenceMatrix = vnl_inverse( referenceMatrix );
-        info.m_Z11 = inverseReferenceMatrix.get( 0, 0 );
-        info.m_Z21 = inverseReferenceMatrix.get( 1, 0 );
-        info.m_Z31 = inverseReferenceMatrix.get( 2, 0 );
-        info.m_Z41 = inverseReferenceMatrix.get( 3, 0 );
-
-        info.m_Z12 = inverseReferenceMatrix.get( 0, 1 );
-        info.m_Z22 = inverseReferenceMatrix.get( 1, 1 );
-        info.m_Z32 = inverseReferenceMatrix.get( 2, 1 );
-        info.m_Z42 = inverseReferenceMatrix.get( 3, 1 );
-
-        info.m_Z13 = inverseReferenceMatrix.get( 0, 2 );
-        info.m_Z23 = inverseReferenceMatrix.get( 1, 2 );
-        info.m_Z33 = inverseReferenceMatrix.get( 2, 2 );
-        info.m_Z43 = inverseReferenceMatrix.get( 3, 2 );
-  
-	if(0){//if(cellIt.Index() == 1652908){
-         std::cout << "Calculated reference tetrahedron info as follows:" << std::endl;
-         std::cout << "     p0: [" << x0 << ", " << y0 << ", " << z0 << "]" << std::endl;
-         std::cout << "     p1: [" << x1 << ", " << y1 << ", " << z1 << "]" << std::endl;
-         std::cout << "     p2: [" << x2 << ", " << y2 << ", " << z2 << "]" << std::endl;
-         std::cout << "     p3: [" << x3 << ", " << y3 << ", " << z3 << "]" << std::endl;
-         std::cout << "      first column of Z: [" << info.m_Z11 << ", "
-                                                   << info.m_Z21 << ", "
-                                                   << info.m_Z31 << ", "
-                                                   << info.m_Z41 << "]'" << std::endl;
-         std::cout << "     second column of Z: [" << info.m_Z12 << ", "
-                                                   << info.m_Z22 << ", "
-                                                   << info.m_Z32 << ", "
-                                                   << info.m_Z42 << "]'" << std::endl;
-         std::cout << "      third column of Z: [" << info.m_Z13 << ", "
-                                                   << info.m_Z23 << ", "
-                                                   << info.m_Z33 << ", "
-                                                   << info.m_Z43 << "]'" << std::endl;
-        std::cout << "      m_ReferenceVolumeTimesK: " << info.m_ReferenceVolumeTimesK << std::endl;
-	}
-        m_ReferenceTetrahedronInfos->InsertElement( cellIt.Index(), info );
-        }
-      
-      } // End loop over all cells
-
-    //std::cout << "...done!" << std::endl;
+    ReferenceTetrahedronInfo&  info = infos[ cellNumber ];
+    info.m_ReferenceVolumeTimesK = m_K * determinant / 6;
+    info.m_Z21 = A * inverse;
+    info.m_Z31 = B * inverse;
+    info.m_Z41 = C * inverse;
+    info.m_Z22 = ( c * h - b * i ) * inverse;
+    info.m_Z32 = ( a * i - c * g ) * inverse;
+    info.m_Z42 = ( b * g - a * h ) * inverse;
+    info.m_Z23 = ( b * f - c * e ) * inverse;
+    info.m_Z33 = ( c * d - a * f ) * inverse;
+    info.m_Z43 = ( a * e - b * d ) * inverse;
+    info.m_Z11 = -( info.m_Z21 + info.m_Z31 + info.m_Z41 );
+    info.m_Z12 = -( info.m_Z22 + info.m_Z32 + info.m_Z42 );
+    info.m_Z13 = -( info.m_Z23 + info.m_Z33 + info.m_Z43 );
     }
 
   return m_ReferenceTetrahedronInfos;
-
 }
 
-
-
-
-//
-//
-// 
 bool
 AtlasMeshCollection
 ::Write( const char* fileName ) const
 {
-
-  // Only write if all fields are set
-  if ( ( !m_PointParameters ) || ( !m_Cells ) || ( !m_ReferencePosition ) ||
-       ( !m_Positions.size() ) )
+  if ( !m_PointParameters || !m_Cells || !m_ReferencePosition || m_Positions.empty() )
     {
     std::cerr << "Not a complete mesh collection" << std::endl;
     return false;
     }
-    
-  // Open the file name
-  std::ostringstream  out;
 
-  // Write some general mesh info
-  out << "Number of points: " << m_PointParameters->Size() << std::endl;
-  out << "Number of cells: " << m_Cells->Size() << std::endl;
-  out << "Number of labels: " << m_PointParameters->Begin().Value().m_Alphas.size() << std::endl;
-  out << "Number of meshes: " << this->GetNumberOfMeshes() << std::endl;
+  const auto&  parameters = m_PointParameters->CastToSTLConstContainer();
+  const auto&  tetrahedra = m_Cells->CastToSTLConstContainer();
+  constexpr std::string_view  cellTypes[ 3 ] = { "VERTEX   ", "LINE   ", "TRIANGLE   " };
 
-  // Write out reference position
-  out << "Reference position " << std::endl;
-  for ( PointsContainerType::ConstIterator  pointIt = m_ReferencePosition->Begin();
-        pointIt != m_ReferencePosition->End();
-        ++pointIt )
+  std::size_t  numberOfCells = tetrahedra.size();
+  for ( std::size_t points = 1; points <= 3; points++ )
     {
-    out << "   " << pointIt.Index() << "  "
-        << pointIt.Value()[ 0 ] << "  " << pointIt.Value()[ 1 ] << "  " << pointIt.Value()[ 2 ] << std::endl;
+    numberOfCells += m_LowerDimensionalCells[ points - 1 ].size() / points;
     }
-  
-  // Write out K
-  out << "K: " << m_K << std::endl;
-  
-    
-  // Write out positions
-  for ( unsigned int positionNumber = 0; positionNumber < m_Positions.size(); positionNumber++ )
+
+  std::string  out;
+  out.reserve( 256 * ( numberOfCells + parameters.size() ) );
+  Append( out, "Number of points: ", parameters.size(), "\n" );
+  Append( out, "Number of cells: ", numberOfCells, "\n" );
+  Append( out, "Number of labels: ", parameters.front().m_Alphas.size(), "\n" );
+  Append( out, "Number of meshes: ", m_Positions.size(), "\n" );
+
+  Append( out, "Reference position \n" );
+  AppendPositions( out, m_ReferencePosition );
+
+  Append( out, "K: ", m_K, "\n" );
+
+  for ( std::size_t positionNumber = 0; positionNumber < m_Positions.size(); positionNumber++ )
     {
-    out << "Position " << positionNumber << std::endl;
-    
-    PointsContainerType::Pointer  position = m_Positions[ positionNumber ];
-    
-    PointsContainerType::ConstIterator  pointIt = position->Begin();
-    while ( pointIt != position->End() )
-      {
-      out << "   " << pointIt.Index() << "  " 
-          << pointIt.Value()[ 0 ] << "  " << pointIt.Value()[ 1 ] << "  " << pointIt.Value()[ 2 ] << std::endl;
-      
-      ++pointIt;
-      }
-    
+    Append( out, "Position ", positionNumber, "\n" );
+    AppendPositions( out, m_Positions[ positionNumber ] );
     }
-  
-  // Write out cells
-  out << "Cells: " << std::endl;
-  CellsContainerType::ConstIterator  cellIt = m_Cells->Begin();
-  CellsContainerType::ConstIterator  cellEnd = m_Cells->End();
-  while ( cellIt != cellEnd )
+
+  Append( out, "Cells: \n" );
+  std::size_t  cellId = 0;
+  for ( std::size_t points = 1; points <= 3; points++ )
     {
-    AtlasMesh::CellType*  cell = cellIt.Value();
-    
-    out << "   " << cellIt.Index() << "   ";
-    
-    if ( cell->GetType() == AtlasMesh::CellType::VERTEX_CELL )
+    const auto&  ids = m_LowerDimensionalCells[ points - 1 ];
+    for ( std::size_t i = 0; i < ids.size(); i += points, cellId++ )
       {
-      out << "VERTEX   ";
+      Append( out, "   ", cellId, "   ", cellTypes[ points - 1 ] );
+      for ( std::size_t point = 0; point < points; point++ )
+        {
+        Append( out, ids[ i + point ], " " );
+        }
+      out += '\n';
       }
-    else if ( cell->GetType() == AtlasMesh::CellType::LINE_CELL )
-      {
-      out << "LINE   ";
-      }
-    else if ( cell->GetType() == AtlasMesh::CellType::TRIANGLE_CELL )
-      {
-      out << "TRIANGLE   ";
-      }
-    else if ( cell->GetType() == AtlasMesh::CellType::TETRAHEDRON_CELL )
-      {
-      out << "TETRAHEDRON   ";
-      }
-    else
-      {
-      itkExceptionMacro( "Mesh collection may only contain vertices, lines, triangles, and tetrahedra." );
-      }
-        
-    AtlasMesh::CellType::PointIdIterator  pit = cell->PointIdsBegin();
-    while ( pit != cell->PointIdsEnd() )
-      {
-      out << *pit << " ";
-      ++pit;
-      }
-    out << std::endl;
-    
-    ++cellIt;
     }
-  
-    
-  // Write out point parameters
-  out << "Point parameters: " << std::endl;
-  PointDataContainerType::ConstIterator  pointParamIt = m_PointParameters->Begin();
-  while ( pointParamIt !=  m_PointParameters->End() )
+  for ( const auto* cell : tetrahedra )
     {
-    out << "   " << pointParamIt.Index() << "   ";
-    
-    // Alphas
-    for ( unsigned int i=0; i < pointParamIt.Value().m_Alphas.size(); i++ )
+    Append( out, "   ", cellId++, "   TETRAHEDRON   " );
+    for ( auto pit = cell->PointIdsBegin(); pit != cell->PointIdsEnd(); ++pit )
       {
-      out << pointParamIt.Value().m_Alphas[ i ] << "  ";
+      Append( out, *pit, " " );
       }
-    
-    
-    // Can-change alphas
-    if ( pointParamIt.Value().m_CanChangeAlphas )
-      {
-      out << "true  ";
-      }
-    else
-      {
-      out << "false  ";
-      }
-      
-    // Can-move X
-    if ( pointParamIt.Value().m_CanMoveX )
-      {
-      out << "true  ";
-      }
-    else
-      {
-      out << "false  ";
-      }
-      
-    // Can-move Y
-    if ( pointParamIt.Value().m_CanMoveY )
-      {
-      out << "true  ";
-      }
-    else
-      {
-      out << "false  ";
-      }
-    
-    // Can-move Z
-    if ( pointParamIt.Value().m_CanMoveZ )
-      {
-      out << "true  ";
-      }
-    else
-      {
-      out << "false  ";
-      }
-    
-    out << std::endl;
-    ++pointParamIt;
+    out += '\n';
     }
-        
+
+  const auto  flag = []( bool value ) { return value ? std::string_view( "true  " ) : std::string_view( "false  " ); };
+  Append( out, "Point parameters: \n" );
+  for ( std::size_t node = 0; node < parameters.size(); node++ )
+    {
+    Append( out, "   ", node, "   " );
+    for ( const float alpha : parameters[ node ].m_Alphas )
+      {
+      Append( out, alpha, "  " );
+      }
+    Append( out, flag( parameters[ node ].m_CanChangeAlphas ), flag( parameters[ node ].m_CanMoveX ),
+            flag( parameters[ node ].m_CanMoveY ), flag( parameters[ node ].m_CanMoveZ ), "\n" );
+    }
+
+  // These are intermediate files, read back within the same run, so don't spend time on compressing them hard
   const std::string  zippedFileName = std::string( fileName ) + ".gz";
-  gzFile  file = gzopen( zippedFileName.c_str(), "wb" );
+  gzFile  file = gzopen( zippedFileName.c_str(), "wb1" );
   if ( !file )
     {
     std::cerr << "Can't open " << zippedFileName << " for writing." << std::endl;
     return false;
     }
-  const std::string  contents = out.str();
-  const bool  written = gzwrite( file, contents.data(), contents.size() ) == static_cast< int >( contents.size() );
+  gzbuffer( file, 1 << 20 );
+  bool  written = true;
+  for ( std::size_t offset = 0; offset < out.size() && written; )
+    {
+    const unsigned int  chunk = static_cast< unsigned int >( std::min< std::size_t >( out.size() - offset, 1u << 30 ) );
+    written = gzwrite( file, out.data() + offset, chunk ) == static_cast< int >( chunk );
+    offset += chunk;
+    }
   gzclose( file );
-
   return written;
-    
 }
 
-
-//
-//
-//
-template< class T >
-static bool GetValue( const std::string line, const std::string& searchString, T& value )
-{
-  std::size_t  foundPosition;
-  std::string  valueString = line;
-  
-  if ( ( foundPosition = valueString.find( searchString ) ) == std::string::npos )
-    return false;
-    
-  valueString.erase( foundPosition, searchString.size() ); 
-  std::istringstream  valueStream( valueString );
-  valueStream >> value;
-
-  return true;
-}
-
-
-//  
-//
-//
 bool
 AtlasMeshCollection
 ::Read( const char* fileName )
 {
-  // Clean up cache of what we may have already
-  m_ReferenceTetrahedronInfos = 0;
-  m_Meshes.clear();
-
-  // gzread also reads uncompressed files
-  gzFile  file = gzopen( fileName, "rb" );
-  if ( !file )
-    {
-    // Try the gz extenstion
-    const std::string  zippedFileName = std::string( fileName ) + ".gz";
-    file = gzopen( zippedFileName.c_str(), "rb" );
-    if ( !file )
-      {
-      std::cerr << "Can't open " << fileName << " for reading" << std::endl;
-      return false;
-      }
-    }
-
-  std::string  contents;
-  char  chunk[ 1 << 16 ];
-  int  numberOfBytesRead;
-  while ( ( numberOfBytesRead = gzread( file, chunk, sizeof( chunk ) ) ) > 0 )
-    {
-    contents.append( chunk, numberOfBytesRead );
-    }
-  gzclose( file );
-  if ( numberOfBytesRead < 0 )
+  const auto  parsed = GetParsedAtlas( fileName );
+  if ( !parsed )
     {
     std::cerr << "Can't read " << fileName << std::endl;
     return false;
     }
-  std::istringstream  in( contents );
 
-  const int size = 1023;
-  char buffer[ size ];
-  std::string  line;
-  
-  // Number of points
-  if ( !in.getline( buffer, size ) )
-    return false;
-  line = buffer;
-  unsigned int  numberOfPoints;
-  if ( !GetValue( line, "Number of points:",  numberOfPoints ) )
-    return false;
+  m_ReferenceTetrahedronInfos = nullptr;
+  m_K = parsed->m_K;
 
-  // Number of cells
-  if ( !in.getline( buffer, size ) )
-    return false;
-  line = buffer;
-  unsigned int  numberOfCells;
-  if ( !GetValue( line, "Number of cells:",  numberOfCells ) )
-    return false;
-  
-  // Number of labels
-  if ( !in.getline( buffer, size ) )
-    return false;
-  line = buffer;
-  unsigned int  numberOfLabels;
-  if ( !GetValue( line, "Number of labels:",  numberOfLabels ) )
-    return false;
-
-  // Number of meshes
-  if ( !in.getline( buffer, size ) )
-    return false;
-  line = buffer;
-  unsigned int  numberOfMeshes;
-  if ( !GetValue( line, "Number of meshes:",  numberOfMeshes ) )
-    return false;
-  
-  // Some output
-  //std::cout << "numberOfPoints: " << numberOfPoints << std::endl;
-  //std::cout << "numberOfCells: " << numberOfCells << std::endl;
-  //std::cout << "numberOfLabels: " << numberOfLabels << std::endl;
-  //std::cout << "numberOfMeshes: " << numberOfMeshes << std::endl;
-
-
-  // Read reference position
-  //std::cout << "Reading reference position " << std::endl;
-  
-  // Skip the line saying "Reference position"
-  if ( !in.getline( buffer, size ) )
-    return false;
-  
-  std::map< AtlasMesh::PointIdentifier, AtlasMesh::PointIdentifier >  pointIdCompressionLookupTable;
-  
   m_ReferencePosition = PointsContainerType::New();
-  for ( unsigned int pointNumber = 0; pointNumber < numberOfPoints; pointNumber++ )
-    {
-    // Get the line
-    if ( !in.getline( buffer, size ) )
-      return false;
-    line = buffer;
-    std::istringstream  lineStream( line );
-    AtlasMesh::PointType  point;
-    AtlasMesh::PointIdentifier  id;
-    lineStream >> id >> point[ 0 ] >> point[ 1 ] >> point[ 2 ];
-
-    const AtlasMesh::PointIdentifier  originalId = id;
-    id = pointIdCompressionLookupTable.size();
-    pointIdCompressionLookupTable[ originalId ] = id;
-
-    // On Mac, istringstream cannot convert strings holding tiny float values into floats
-    if ( lineStream.fail() )
-      {
-      itkExceptionMacro( "The following line could not be parsed into floats: " << line );
-      }
-    
-    //std::cout << "   Adding point " << id << ": " << point << std::endl;
-    m_ReferencePosition->InsertElement( id, point );
-    }
-  
-
-  // Read K
-  if ( !in.getline( buffer, size ) )
-    return false;
-  line = buffer;
-  if ( !GetValue( line, "K:",  m_K ) )
-    return false;
-   
-  
-  // Read positions
+  m_ReferencePosition->CastToSTLContainer() = parsed->m_ReferencePosition;
   m_Positions.clear();
-  for ( unsigned int i = 0; i < numberOfMeshes; i++ )
+  for ( const auto& positions : parsed->m_Positions )
     {
-    //std::cout << "Reading positions " << i << std::endl;
-    
-    // Skip the line saying "Position X"
-    if ( !in.getline( buffer, size ) )
-      return false;
-    
-    PointsContainerType::Pointer  position = PointsContainerType::New();
-    for ( unsigned int pointNumber = 0; pointNumber < numberOfPoints; pointNumber++ )
-      {
-      // Get the line
-      if ( !in.getline( buffer, size ) )
-        return false;
-      line = buffer;
-      std::istringstream  lineStream( line );
-      AtlasMesh::PointType  point;
-      AtlasMesh::PointIdentifier  id;
-      lineStream >> id >> point[ 0 ] >> point[ 1 ] >> point[ 2 ];
-      
-      id = pointIdCompressionLookupTable.find( id )->second;
-    
-      // On Mac, istringstream cannot convert strings holding tiny float values into floats
-      if ( lineStream.fail() )
-        {
-        itkExceptionMacro( "The following line could not be parsed into floats: " << line );
-        }
-
-      //std::cout << "   Adding point " << id << ": " << point << std::endl;
-      position->InsertElement( id, point );
-      }
-      
-      
-    // Push back
+    auto  position = PointsContainerType::New();
+    position->CastToSTLContainer() = positions;
     m_Positions.push_back( position );
-    }                                                
-   
-  
-  // Read the cells
-  
-  // Skip the line saying "Cells:"
-  if ( !in.getline( buffer, size ) )
-    return false;
+    }
 
-  typedef itk::VertexCell< AtlasMesh::CellType >    VertexCell;
-  typedef itk::LineCell< AtlasMesh::CellType >      LineCell;
-  typedef itk::TriangleCell< AtlasMesh::CellType >  TriangleCell;
-  typedef itk::TetrahedronCell< AtlasMesh::CellType >  TetrahedronCell;
-  
-  std::map< AtlasMesh::CellIdentifier, AtlasMesh::CellIdentifier >  cellIdCompressionLookupTable; 
-  
+  using TetrahedronCell = itk::TetrahedronCell< AtlasMesh::CellType >;
+  this->ReleaseCells();
   m_Cells = CellsContainerType::New();
-  for ( unsigned int cellNumber = 0; cellNumber < numberOfCells; cellNumber++ )
+  auto&  cells = m_Cells->CastToSTLContainer();
+  cells.reserve( parsed->m_Tetrahedra.size() );
+  for ( const auto& ids : parsed->m_Tetrahedra )
     {
-    // Get the line
-    if ( !in.getline( buffer, size ) )
-      return false;
-    line = buffer;
-    std::istringstream  lineStream( line );
-    AtlasMesh::CellIdentifier  cellId;
-    std::string  cellType;
-    lineStream >> cellId >> cellType;
-    
-    const AtlasMesh::CellIdentifier  originalCellId = cellId;
-    cellId = cellIdCompressionLookupTable.size();
-    cellIdCompressionLookupTable[ originalCellId ] = cellId;
-  
-    //std::cout << "Detected cell with id: " << cellId << " of type: " << cellType << std::endl;     
-    
-    if ( cellType == "VERTEX" )
-      {
-      // Read the id of the point
-      AtlasMesh::PointIdentifier  pointId0;
-      lineStream >> pointId0;
-    
-      pointId0 = pointIdCompressionLookupTable.find( pointId0 )->second;
-      
-      // Create a new vertex cell
-      AtlasMesh::CellAutoPointer newCell;
-      newCell.TakeOwnership( new VertexCell );
-      newCell->SetPointId( 0, pointId0 );
-      
-      // Add the cell
-      m_Cells->InsertElement( cellId, newCell.ReleaseOwnership() );
-      }
-    else if ( cellType == "LINE" )
-      {
-      // Read the id of the points
-      AtlasMesh::PointIdentifier  pointId0;
-      AtlasMesh::PointIdentifier  pointId1;
-      lineStream >> pointId0 >> pointId1;
-
-      pointId0 = pointIdCompressionLookupTable.find( pointId0 )->second;
-      pointId1 = pointIdCompressionLookupTable.find( pointId1 )->second;
-    
-      // Create a new line cell
-      AtlasMesh::CellAutoPointer newCell;
-      newCell.TakeOwnership( new LineCell );
-      newCell->SetPointId( 0, pointId0 );
-      newCell->SetPointId( 1, pointId1 );
-      
-      // Add the cell
-      m_Cells->InsertElement( cellId, newCell.ReleaseOwnership() );
-      
-      }
-    else if ( cellType == "TRIANGLE" )
-      {
-      // Read the id of the points
-      AtlasMesh::PointIdentifier  pointId0;
-      AtlasMesh::PointIdentifier  pointId1;
-      AtlasMesh::PointIdentifier  pointId2;
-      lineStream >> pointId0 >> pointId1 >> pointId2;
-      
-      pointId0 = pointIdCompressionLookupTable.find( pointId0 )->second;
-      pointId1 = pointIdCompressionLookupTable.find( pointId1 )->second;
-      pointId2 = pointIdCompressionLookupTable.find( pointId2 )->second;
-    
-      // Create a new triangle cell
-      AtlasMesh::CellAutoPointer newCell;
-      newCell.TakeOwnership( new TriangleCell );
-      newCell->SetPointId( 0, pointId0 );
-      newCell->SetPointId( 1, pointId1 );
-      newCell->SetPointId( 2, pointId2 );
-      
-      // Add the cell
-      m_Cells->InsertElement( cellId, newCell.ReleaseOwnership() );
-
-      }
-    else
-      {
-      // Read the id of the points
-      AtlasMesh::PointIdentifier  pointId0;
-      AtlasMesh::PointIdentifier  pointId1;
-      AtlasMesh::PointIdentifier  pointId2;
-      AtlasMesh::PointIdentifier  pointId3;
-      lineStream >> pointId0 >> pointId1 >> pointId2 >> pointId3;
-      
-      pointId0 = pointIdCompressionLookupTable.find( pointId0 )->second;
-      pointId1 = pointIdCompressionLookupTable.find( pointId1 )->second;
-      pointId2 = pointIdCompressionLookupTable.find( pointId2 )->second;
-      pointId3 = pointIdCompressionLookupTable.find( pointId3 )->second;
-    
-      // Create a new triangle cell
-      AtlasMesh::CellAutoPointer newCell;
-      newCell.TakeOwnership( new TetrahedronCell );
-      newCell->SetPointId( 0, pointId0 );
-      newCell->SetPointId( 1, pointId1 );
-      newCell->SetPointId( 2, pointId2 );
-      newCell->SetPointId( 3, pointId3 );
-      
-      // Add the cell
-      m_Cells->InsertElement( cellId, newCell.ReleaseOwnership() );
-
-      }
-    
+    auto*  cell = new TetrahedronCell;
+    std::copy( ids.begin(), ids.end(), cell->PointIdsBegin() );
+    cells.push_back( cell );
     }
-    
-    
-      
-  // Read point parameters
-  
-  // Skip the line saying "Point parameters:"
-  if ( !in.getline( buffer, size ) )
-    return false;
-  
+  m_LowerDimensionalCells = parsed->m_LowerDimensionalCells;
+
   m_PointParameters = PointDataContainerType::New();
-  for ( unsigned int pointNumber = 0; pointNumber < numberOfPoints; pointNumber++ )
+  auto&  parameters = m_PointParameters->CastToSTLContainer();
+  const std::size_t  numberOfPoints = parsed->m_ReferencePosition.size();
+  parameters.resize( numberOfPoints );
+  for ( std::size_t node = 0; node < numberOfPoints; node++ )
     {
-     // Get the line
-    if ( !in.getline( buffer, size ) )
-      return false;
-    line = buffer;
-    std::istringstream  lineStream( line );
-    AtlasMesh::PointIdentifier  pointId;
-    lineStream >> pointId;
-    pointId = pointIdCompressionLookupTable.find( pointId )->second;
-    AtlasAlphasType   alphas( numberOfLabels );
-    AtlasMesh::PixelType  pointParameter;
-    pointParameter.m_Alphas = alphas;
-    for ( unsigned int labelNumber=0; labelNumber < numberOfLabels; labelNumber++ )
-      {
-      lineStream >> pointParameter.m_Alphas[ labelNumber ];
-
-        // On Mac, istringstream cannot convert strings holding tiny float values into float
-        if ( lineStream.fail() )
-        {
-          pointParameter.m_Alphas[ labelNumber ] = 0.0f;
-          lineStream.clear();
-        }
-
-      }
-    std::string  canChangeAlphasString;
-    std::string  canMoveXString;
-    std::string  canMoveYString;
-    std::string  canMoveZString;
-    lineStream >> canChangeAlphasString >> canMoveXString >> canMoveYString >> canMoveZString;
-    if ( canChangeAlphasString == "true" )
-      {
-      pointParameter.m_CanChangeAlphas = true;
-      }
-    else
-      {
-      pointParameter.m_CanChangeAlphas = false;
-      }
-    if ( canMoveXString == "true" )
-      {
-      pointParameter.m_CanMoveX = true;
-      }
-    else
-      {
-      pointParameter.m_CanMoveX = false;
-      }
-    if ( canMoveYString == "true" )
-      {
-      pointParameter.m_CanMoveY = true;
-      }
-    else
-      {
-      pointParameter.m_CanMoveY = false;
-      }
-    if ( canMoveZString == "true" )
-      {
-      pointParameter.m_CanMoveZ = true;
-      }
-    else
-      {
-      pointParameter.m_CanMoveZ = false;
-      }
-   
-    // Insert 
-    m_PointParameters->InsertElement( pointId, pointParameter );
+    PointParameters&  parameter = parameters[ node ];
+    parameter.m_Alphas.SetSize( parsed->m_NumberOfLabels );
+    std::copy_n( parsed->m_Alphas.data() + node * parsed->m_NumberOfLabels, parsed->m_NumberOfLabels, parameter.m_Alphas.data_block() );
+    const std::uint8_t  flags = parsed->m_Flags[ node ];
+    parameter.m_CanChangeAlphas = flags & 1;
+    parameter.m_CanMoveX = flags & 2;
+    parameter.m_CanMoveY = flags & 4;
+    parameter.m_CanMoveZ = flags & 8;
     }
-        
 
   return true;
 }
 
-/*!
-  \fn void AtlasMeshCollection::Transform( int meshNumber, const TransformType* transform )
-  \brief Applies the given transform to the given mesh. The reference mesh is used when
-  meshNumber = nMeshes+1. m_ReferenceTetrahedronInfos and m_Meshes are cleared forcing
-  a regeneration of those data.
-*/
 void
 AtlasMeshCollection
 ::Transform( int meshNumber, const TransformType* transform )
 {
-  // Sanity check on requested mesh
   if ( meshNumber >= static_cast< int >( m_Positions.size() ) )
     {
     itkExceptionMacro( "Can't transform mesh number " << meshNumber << " because there are only " << m_Positions.size() << " meshes!" );
     }
 
-  if ( !transform )
+  const PointsContainerType::Pointer  position = ( meshNumber >= 0 ) ? m_Positions[ meshNumber ] : m_ReferencePosition;
+  for ( auto& point : position->CastToSTLContainer() )
     {
-    std::cout << "No transform set to transform the mesh with!" << std::endl;
-    return;
+    point = transform->TransformPoint( point );
     }
-
-  // Select the position container to work on
-  PointsContainerType::Pointer  position;
-  if ( meshNumber >= 0 )
-    {
-    position = m_Positions[ meshNumber ];
-    }
-  else
-    {
-    position = m_ReferencePosition;
-    }
-
-  // Now loop over all points, and alter their positions
-  std::cout << "Transforming points" << std::endl;
-  for ( PointsContainerType::Iterator  pointIt = position->Begin();
-        pointIt != position->End();
-        ++pointIt )
-    {
-    pointIt.Value() = transform->TransformPoint( pointIt.Value() );
-    }
-
 
   // Cached data members are no longer valid
-  m_ReferenceTetrahedronInfos = 0;
-  m_Meshes.clear();
-
+  m_ReferenceTetrahedronInfos = nullptr;
 }
-
-
-
 
 } // end namespace kvl

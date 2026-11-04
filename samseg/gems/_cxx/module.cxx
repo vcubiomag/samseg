@@ -9,6 +9,7 @@
 #include "pyKvlCalculator.h"
 #include "pyKvlImage.h"
 #include "pyKvlMesh.h"
+#include "pyKvlMixture.h"
 #include "pyKvlOptimizer.h"
 #include "pyKvlTransform.h"
 #include "pyKvlRegistration.h"
@@ -44,12 +45,35 @@ NB_MODULE(gemsbindings, m) {
             .def_static("smooth_image_buffer", &KvlImage::smoothImageBuffer)
             ;
 
+    nb::class_<kvl::VoxelSelection>(m, "KvlVoxelSelection")
+            .def("__init__", [](kvl::VoxelSelection *self, const std::vector<long> &shape, const nb::ndarray<const std::int64_t, nb::ndim<1>, nb::c_contig> &voxels) {
+                new (self) kvl::VoxelSelection({shape[0], shape[1], shape[2]}, voxels.data(), voxels.shape(0));
+            }, nb::arg("shape"), nb::arg("voxels"))
+            ;
+
+    nb::class_<KvlSparsePriors>(m, "KvlSparsePriors")
+            .def("compute_posteriors", &KvlSparsePriors::ComputePosteriors, nb::arg("data").noconvert(), nb::arg("means"),
+                 nb::arg("inverseCholeskys"), nb::arg("logScales"), nb::arg("numberOfGaussiansPerClass"), nb::arg("keepPosteriors"))
+            .def("compute_class_statistics", &KvlSparsePriors::ComputeClassStatistics, nb::arg("data").noconvert(), nb::arg("numberOfClasses"))
+            .def("compute_bias_field_terms", &KvlSparsePriors::ComputeBiasFieldTerms, nb::arg("maskedImages").noconvert(), nb::arg("pairWeights"),
+                 nb::arg("weightedMeans"), nb::arg("firstContrasts"), nb::arg("secondContrasts"))
+            ;
+
+    m.def("scatter_to_volume", &ScatterToVolume, nb::arg("values").noconvert(), nb::arg("column"), nb::arg("voxels").noconvert(), nb::arg("volume").noconvert());
+    m.def("subtract_bias_field", &SubtractBiasField, nb::arg("images").noconvert(), nb::arg("column"), nb::arg("rowCoefficients"), nb::arg("basisFunctions"),
+          nb::arg("voxels").noconvert(), nb::arg("data").noconvert());
+    m.def("compute_class_likelihoods", &ComputeClassLikelihoods, nb::arg("data").noconvert(), nb::arg("means"), nb::arg("inverseCholeskys"),
+          nb::arg("logScales"), nb::arg("numberOfGaussiansPerClass"), nb::arg("likelihoods").noconvert());
+    m.def("compute_gaussian_likelihoods", &ComputeGaussianLikelihoods, nb::arg("data"), nb::arg("means"), nb::arg("inverseCholeskys"), nb::arg("logScales"));
+
     nb::class_<KvlMesh>(m, "KvlMesh")
             .def_prop_rw("points", &KvlMesh::GetPointSet, &KvlMesh::SetPointSet, nb::for_getter(nb::rv_policy::automatic))
             .def_prop_rw("alphas", &KvlMesh::GetAlphas, &KvlMesh::SetAlphas, nb::for_getter(nb::rv_policy::automatic))
             .def("scale", &KvlMesh::Scale)
-            .def("rasterize_values", &KvlMesh::RasterizeValues, nb::arg("shape"), nb::arg("values"))
+            .def("rasterize_values", &KvlMesh::RasterizeValues<float>, nb::arg("shape"), nb::arg("values").noconvert())
+            .def("rasterize_values", &KvlMesh::RasterizeValues<double>, nb::arg("shape"), nb::arg("values"))
             .def("rasterize", &KvlMesh::RasterizeMesh, nb::arg("shape"), nb::arg("classNumber") = -1)
+            .def("rasterize_priors", &KvlMesh::RasterizePriors, nb::arg("voxelSelection"))
             // Writes the boundary nodes it adds back into the caller's mask, so it can't work on a converted copy
             .def("get_submesh", &KvlMesh::GetSubmesh, nb::arg("mask").noconvert(), nb::rv_policy::take_ownership)
             // Aliases to help with profiling
@@ -72,21 +96,18 @@ NB_MODULE(gemsbindings, m) {
                 const std::vector<KvlImage *> &,
                 const std::string &,
                 const KvlTransform *,
-                const Matrix &,
-                const nb::ndarray<const double, nb::ndim<3>> &,
-                const nb::ndarray<const float, nb::ndim<1>> &,
-                const std::vector<int> &,
+                const LikelihoodMatrix &,
+                const nb::object &,
                 const Matrix &>(),
                 nb::arg("typeName"),
                 nb::arg("images"),
                 nb::arg("boundaryCondition"),
                 nb::arg("transform").none() = nb::none(),
-                nb::arg("means").none() = nb::none(),
-                nb::arg("variances").none() = nb::none(),
-                nb::arg("mixtureWeights").none() = nb::none(),
-                nb::arg("numberOfGaussiansPerClass") = std::vector<int>(),
+                nb::arg("likelihoods").none() = nb::none(),
+                nb::arg("voxelSelection").none() = nb::none(),
                 nb::arg("targetPoints").none() = nb::none())
             .def("evaluate_mesh_position", &KvlCostAndGradientCalculator::EvaluateMeshPosition)
+            .def("evaluate_mesh_cost", &KvlCostAndGradientCalculator::EvaluateMeshCost)
             // Alias to help with profiling
             .def("evaluate_mesh_position_a", &KvlCostAndGradientCalculator::EvaluateMeshPosition)
             ;
@@ -138,4 +159,5 @@ NB_MODULE(gemsbindings, m) {
             ;
 
     m.def("setGlobalDefaultNumberOfThreads", &setGlobalDefaultNumberOfThreads, "Sets the maximum number of threads for ITK.");
+    m.def("getGlobalDefaultNumberOfThreads", []() { return itk::MultiThreaderBase::GetGlobalDefaultNumberOfThreads(); });
 }

@@ -1,106 +1,75 @@
 #ifndef __kvlAtlasMeshCollection_h
 #define __kvlAtlasMeshCollection_h
 
-#include "kvlAtlasMesh.h"
+#include <array>
+#include <cstdint>
+#include <vector>
+
 #include "itkAffineTransform.h"
-
-
+#include "kvlAtlasMesh.h"
 
 namespace kvl
 {
 
-
 class AtlasMeshCollection: public itk::Object
 {
 public :
-  
-  /** Standard class typedefs */
-  typedef AtlasMeshCollection  Self;
-  typedef itk::Object  Superclass;
-  typedef itk::SmartPointer< Self >  Pointer;
-  typedef itk::SmartPointer< const Self >  ConstPointer;
+  using Self = AtlasMeshCollection;
+  using Superclass = itk::Object;
+  using Pointer = itk::SmartPointer< Self >;
+  using ConstPointer = itk::SmartPointer< const Self >;
 
-  /** Method for creation through the object factory. */
   itkNewMacro( Self );
+  itkOverrideGetNameOfClassMacro(AtlasMeshCollection);
 
-  /** Run-time type information (and related methods). */
-  itkTypeMacro( AtlasMeshCollection, itk::Object );
-  
-  // Some typedefs
-  typedef AtlasMesh::PointsContainer  PointsContainerType;
-  typedef AtlasMesh::PointDataContainer  PointDataContainerType;
-  typedef AtlasMesh::CellsContainer  CellsContainerType;
-  typedef AtlasMesh::CellDataContainer  CellDataContainerType;
+  using PointsContainerType = AtlasMesh::PointsContainer;
+  using PointDataContainerType = AtlasMesh::PointDataContainer;
+  using CellsContainerType = AtlasMesh::CellsContainer;
+  using CellDataContainerType = AtlasMesh::CellDataContainer;
+  using TransformType = itk::AffineTransform< double, 3 >;
 
-  //
-  CellsContainerType*  GetCells()
+  CellsContainerType* GetCells()
     { return m_Cells; }
 
-  //
   void SetK( double K )
-    { m_K = K; m_ReferenceTetrahedronInfos = 0; m_Meshes.clear(); }
-  float GetK() const
+    { m_K = K; m_ReferenceTetrahedronInfos = nullptr; }
+  double GetK() const
     { return m_K; }
 
-  //
-  const CellDataContainerType*  GetReferenceTetrahedronInfos() const;
+  const CellDataContainerType* GetReferenceTetrahedronInfos() const;
 
-  //
   unsigned int GetNumberOfMeshes() const
     { return static_cast< unsigned int >( m_Positions.size() ); }
-    
-  //
-  AtlasMesh::ConstPointer  GetReferenceMesh() const;
-  
-  
-  // Write out to file
+
+  AtlasMesh::ConstPointer GetReferenceMesh() const;
+
   bool Write( const char* fileName ) const;
-  
-  // Read from file
   bool Read( const char* fileName );
-  
-  
-  //
-  typedef  itk::AffineTransform< double, 3 >  TransformType;
-  void  Transform( int meshNumber, const TransformType* transform );
+
+  void Transform( int meshNumber, const TransformType* transform );
 
 protected :
-  // Constructor
-  AtlasMeshCollection();
-  
-  // Destructor
-  virtual ~AtlasMeshCollection();
-  
-  // Print
-  void PrintSelf( std::ostream& os, itk::Indent indent ) const override;
+  AtlasMeshCollection() = default;
+  ~AtlasMeshCollection() override;
 
 private :
-  AtlasMeshCollection(const Self&); //purposely not implemented
-  void operator=(const Self&); //purposely not implemented
+  void ReleaseCells();
 
-  // Data members
-  // PointParameters have Alpha vector and flags to indicate whether 
-  //  point can move in a given direction (see kvlAtlasMesh.h)
+  ITK_DISALLOW_COPY_AND_MOVE(AtlasMeshCollection);
+
   PointDataContainerType::Pointer  m_PointParameters;
-
-  // Vector of pointers to point containers, one for each mesh
   std::vector< PointsContainerType::Pointer >  m_Positions;
+  CellsContainerType::Pointer  m_Cells;
+  PointsContainerType::Pointer  m_ReferencePosition;
+  double  m_K = 10;
 
-  CellsContainerType::Pointer  m_Cells; // m_Cells = mesh->GetCells();
-  PointsContainerType::Pointer m_ReferencePosition; //m_ReferencePosition = mesh->GetPoints();
-  double  m_K; // stiffness, applies to all meshes
+  // Atlas files also hold vertices, lines and triangles, indexed here by their number of points minus one. Only the
+  // tetrahedra are ever used, which are a small minority: the others only need to survive writing the collection again.
+  std::array< std::vector< std::uint32_t >, 3 >  m_LowerDimensionalCells;
 
-  // This struct has info about the volume of a given tetrahron as well 
-  // as matrix info. See kvlAtlasMesh.h
-  mutable CellDataContainerType::Pointer  m_ReferenceTetrahedronInfos; // Cached
-
-  mutable std::vector< AtlasMesh::Pointer >  m_Meshes;  // Cached
-
+  mutable CellDataContainerType::Pointer  m_ReferenceTetrahedronInfos;
 };
 
-
-
 } // end namespace kvl
-
 
 #endif

@@ -12,11 +12,10 @@ def kvlGetMergingFractionsTable( names, mergeOptions ):
     '''Computes a numerOfClasses x numberOfStructures matrix where each column indicates the fractions 
     of the various classes (super-structures) in the corresponding structure. So each column sums to 1.'''
 
-    #
     numberOfClasses = len( mergeOptions )
 
     fractionsTable = np.zeros( ( numberOfClasses, len( names ) ) )
-    mergedNames = [];
+    mergedNames = []
     for classNumber, mergeOption in enumerate( mergeOptions ):
         mergedNames.append( mergeOption.mergedName.strip() )
         for searchString in mergeOption.searchStrings:
@@ -44,13 +43,8 @@ def kvlMergeAlphas( alphas, fractionsTable ):
     '''Creates a 'mergedAlphas' matrix where one or more columns of the 'alphas'
     matrix have been "merged" (i.e., added together).'''
 
-    # Make sure we're dealing with a valid mesh
     meshValidityTest( alphas, 'alphas' )
-
-    # Do the actual merging
     mergedAlphas = np.dot( alphas, fractionsTable.T )
-
-    # Make sure we're dealing with a valid mesh
     meshValidityTest( mergedAlphas, 'mergedAlphas' )
 
     return mergedAlphas

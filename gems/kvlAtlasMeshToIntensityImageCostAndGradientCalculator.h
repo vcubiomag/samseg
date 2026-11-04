@@ -2,76 +2,48 @@
 #define __kvlAtlasMeshToIntensityImageCostAndGradientCalculator_h
 
 #include "kvlAtlasMeshPositionCostAndGradientCalculator.h"
-#include "itkImage.h"
-#include "kvlGMMLikelihoodImageFilter.h"
-
 
 namespace kvl
 {
-
 
 class AtlasMeshToIntensityImageCostAndGradientCalculator:
         public AtlasMeshPositionCostAndGradientCalculator
 {
 public :
-  
-    
-  /** Standard class typedefs */
-  typedef AtlasMeshToIntensityImageCostAndGradientCalculator  Self;
-  typedef AtlasMeshPositionCostAndGradientCalculator Superclass;
-  typedef itk::SmartPointer< Self >  Pointer;
-  typedef itk::SmartPointer< const Self >  ConstPointer;
+  using Self = AtlasMeshToIntensityImageCostAndGradientCalculator;
+  using Superclass = AtlasMeshPositionCostAndGradientCalculator;
+  using Pointer = itk::SmartPointer< Self >;
+  using ConstPointer = itk::SmartPointer< const Self >;
 
-  /** Method for creation through the object factory. */
   itkNewMacro( Self );
+  itkOverrideGetNameOfClassMacro(AtlasMeshToIntensityImageCostAndGradientCalculator);
 
-  /** Run-time type information (and related methods). */
-  itkTypeMacro( AtlasMeshToIntensityImageCostAndGradientCalculator, AtlasMeshPositionCostAndGradientCalculator );
+  // Likelihoods holds P( intensity | class ) as ( voxels of the selection x classes ). The caller keeps both alive.
+  void SetLikelihoods( const float* likelihoods, std::size_t numberOfClasses, const VoxelSelection* voxels )
+    {
+    m_Likelihoods = likelihoods;
+    m_NumberOfClasses = numberOfClasses;
+    m_Voxels = voxels;
+    }
 
-  /** Some typedefs */
-  typedef itk::Image< float, 3 >  ImageType;
-
-  /** */
-  void SetImages( const std::vector< ImageType::ConstPointer >& images );
-
-  /** */
-  void Rasterize( const AtlasMesh* mesh ) override;
-
-  /** */
-  void SetParameters( const std::vector< vnl_vector< double > >& means, 
-                      const std::vector< vnl_matrix< double > >& variances,
-                      const std::vector< double >&  mixtureWeights,
-                      const std::vector< int >&  numberOfGaussiansPerClass );
-
-  
 protected:
-  AtlasMeshToIntensityImageCostAndGradientCalculator();
-  virtual ~AtlasMeshToIntensityImageCostAndGradientCalculator();
+  AtlasMeshToIntensityImageCostAndGradientCalculator() = default;
+  ~AtlasMeshToIntensityImageCostAndGradientCalculator() override = default;
 
-  void AddDataContributionOfTetrahedron( const AtlasMesh::PointType& p0,
-                                         const AtlasMesh::PointType& p1,
-                                         const AtlasMesh::PointType& p2,
-                                         const AtlasMesh::PointType& p3,
-                                         const AtlasAlphasType&  alphasInVertex0,
-                                         const AtlasAlphasType&  alphasInVertex1,
-                                         const AtlasAlphasType&  alphasInVertex2,
-                                         const AtlasAlphasType&  alphasInVertex3,
-                                         ThreadAccumDataType&  priorPlusDataCost,
-                                         AtlasPositionGradientThreadAccumType&  gradientInVertex0,
-                                         AtlasPositionGradientThreadAccumType&  gradientInVertex1,
-                                         AtlasPositionGradientThreadAccumType&  gradientInVertex2,
-                                         AtlasPositionGradientThreadAccumType&  gradientInVertex3 ) override;
-  
+  void AddDataContribution( std::size_t tetrahedron,
+                            const AtlasMesh::PointType& p0,
+                            const AtlasMesh::PointType& p1,
+                            const AtlasMesh::PointType& p2,
+                            const AtlasMesh::PointType& p3,
+                            TetrahedronContribution& contribution ) const override;
+
 private:
-  AtlasMeshToIntensityImageCostAndGradientCalculator(const Self&); //purposely not implemented
-  void operator=(const Self&); //purposely not implemented
-  
-  //
-  typedef GMMLikelihoodImageFilter< ImageType >  LikelihoodFilterType;
-  LikelihoodFilterType::Pointer  m_LikelihoodFilter;
-  
-};
+  ITK_DISALLOW_COPY_AND_MOVE(AtlasMeshToIntensityImageCostAndGradientCalculator);
 
+  const float*  m_Likelihoods = nullptr;
+  std::size_t  m_NumberOfClasses = 0;
+  const VoxelSelection*  m_Voxels = nullptr;
+};
 
 } // end namespace kvl
 

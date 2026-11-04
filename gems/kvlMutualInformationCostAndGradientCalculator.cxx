@@ -1,297 +1,215 @@
 #include "kvlMutualInformationCostAndGradientCalculator.h"
 
-#include <itkMath.h>
-#include "kvlTetrahedronInteriorConstIterator.h"
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <limits>
+#include <numeric>
 
-#include "itkImageRegionConstIterator.h"
-#include "itkImageRegionIterator.h"
-#include <fstream>
+#include "itkMath.h"
+#include "kvlAtlasMeshDrawer.h"
 
 namespace kvl
 {
 
-//
-//
-//
-MutualInformationCostAndGradientCalculator
-::MutualInformationCostAndGradientCalculator()
+namespace
 {
-  
-  m_Histogrammer = Histogrammer::New();
-  m_NumberOfVoxels = 0.0;
-  
-  //this->SetNumberOfThreads( 1 );
-  
+
+// The intensities between which 99.9% of the voxels lie
+std::pair< double, double > ComputeRobustRange( const float* intensities, std::size_t numberOfVoxels )
+{
+  const auto  [ lowest, highest ] = std::minmax_element( intensities, intensities + numberOfVoxels );
+  constexpr int  numberOfBins = 4000;
+  const double  slope = static_cast< double >( numberOfBins - 1 ) / ( static_cast< double >( *highest ) - *lowest );
+  const double  offset = *lowest;
+
+  std::vector< std::size_t >  histogram( numberOfBins, 0 );
+  std::for_each( intensities, intensities + numberOfVoxels,
+                 [ & ]( float intensity ) { histogram[ itk::Math::Round< int >( slope * ( intensity - offset ) ) ]++; } );
+
+  int  robustMinBin = numberOfBins - 1;
+  int  robustMaxBin = numberOfBins - 1;
+  std::size_t  cumulative = 0;
+  bool  foundMin = false;
+  bool  foundMax = false;
+  for ( int bin = 0; bin < numberOfBins && !foundMax; bin++ )
+    {
+    cumulative += histogram[ bin ];
+    const double  fraction = static_cast< double >( cumulative ) / numberOfVoxels;
+    if ( !foundMin && fraction > 0.0005 )
+      {
+      robustMinBin = bin;
+      foundMin = true;
+      }
+    if ( fraction > 0.9995 )
+      {
+      robustMaxBin = bin;
+      foundMax = true;
+      }
+    }
+  return { robustMinBin / slope + offset, robustMaxBin / slope + offset };
 }
 
+} // end anonymous namespace
 
-//
-//
-//
-MutualInformationCostAndGradientCalculator
-::~MutualInformationCostAndGradientCalculator()
-{
-}
-
-
-
-
-//
-//
-//
-void 
+void
 MutualInformationCostAndGradientCalculator
 ::SetImage( const ImageType* image )
 {
-  m_Histogrammer->SetImage( image );
-  
+  const auto  size = image->GetBufferedRegion().GetSize();
+  const std::size_t  numberOfVoxels = image->GetBufferedRegion().GetNumberOfPixels();
+  const float*  intensities = image->GetBufferPointer();
+
+  const auto  [ robustMin, robustMax ] = ComputeRobustRange( intensities, numberOfVoxels );
+  const double  slope = static_cast< double >( m_NumberOfBins - 1 ) / ( robustMax - robustMin );
+
+  // Intensities outside of the robust range are left out
+  std::vector< std::uint32_t >  selected;
+  m_Bins.clear();
+  for ( std::size_t voxel = 0; voxel < numberOfVoxels; voxel++ )
+    {
+    if ( intensities[ voxel ] >= robustMin && intensities[ voxel ] <= robustMax )
+      {
+      selected.push_back( static_cast< std::uint32_t >( voxel ) );
+      m_Bins.push_back( static_cast< std::uint8_t >( itk::Math::Round< int >( slope * ( intensities[ voxel ] - robustMin ) ) ) );
+      }
+    }
+  m_Voxels = VoxelSelection( { static_cast< long >( size[ 0 ] ), static_cast< long >( size[ 1 ] ), static_cast< long >( size[ 2 ] ) },
+                             selected.data(), selected.size() );
 }
- 
 
-
-//
-//
-//
 void
 MutualInformationCostAndGradientCalculator
 ::Rasterize( const AtlasMesh* mesh )
 {
+  const std::size_t  numberOfClasses = mesh->GetPointData()->Begin().Value().m_Alphas.Size();
+  const std::size_t  numberOfRows = m_Bins.size();
+  m_NumberOfClasses = numberOfClasses;
+
+  m_Priors.assign( numberOfRows * numberOfClasses, 0.0f );
+  DrawAlphas( mesh, m_Voxels.GetSize(),
+    [ & ]( std::size_t classNumber, long voxel, long count, double value, double step )
+      {
+      m_Voxels.ForEachInRow( voxel, count,
+        [ & ]( long i, std::uint32_t row )
+          {
+          m_Priors[ row * numberOfClasses + classNumber ] = static_cast< float >( value + i * step );
+          } );
+      } );
 
   // Estimate parameters of generative model using EM
-  const int  numberOfBins = 64;
-  const int  numberOfClasses = mesh->GetPointData()->Begin().Value().m_Alphas.Size();
-  Histogrammer::ConditionalIntensityDistributionType  
-            uniformDistribution( numberOfBins, 
-                                 1.0 / static_cast< double >( numberOfBins ) );
-  std::vector< Histogrammer::ConditionalIntensityDistributionType >
-            conditionalIntensityDistributions( numberOfClasses, uniformDistribution );
-  m_Histogrammer->SetConditionalIntensityDistributions( conditionalIntensityDistributions );          
-  const int  maximumNumberOfIterations = 10; // 10;   
-  double  minLogLikelihood = itk::NumericTraits< double >::max();
-  for ( int iterationNumber = 0; iterationNumber < maximumNumberOfIterations; iterationNumber++ )
+  const std::size_t  histogramSize = numberOfClasses * m_NumberOfBins;
+  std::vector< double >  histogram( histogramSize );
+  m_ConditionalIntensityDistributions.assign( histogramSize, 1.0 / m_NumberOfBins );
+  double  minLogLikelihood = std::numeric_limits< double >::max();
+  constexpr std::size_t  blockSize = 1 << 14;
+  const std::size_t  numberOfBlocks = ( numberOfRows + blockSize - 1 ) / blockSize;
+  std::vector< double >  blockHistograms( numberOfBlocks * histogramSize );
+  std::vector< double >  blockMinLogLikelihoods( numberOfBlocks );
+  for ( int iterationNumber = 0; iterationNumber < 10; iterationNumber++ )
     {
     // E-step
-    m_Histogrammer->Rasterize( mesh );
-  
+    ParallelForBlocks( numberOfRows, blockSize,
+      [ & ]( std::size_t block, std::size_t first, std::size_t last )
+        {
+        double*  blockHistogram = blockHistograms.data() + block * histogramSize;
+        std::fill_n( blockHistogram, histogramSize, 0.0 );
+        std::vector< double >  posterior( numberOfClasses );
+        double  blockMinLogLikelihood = 0.0;
+        for ( std::size_t row = first; row < last; row++ )
+          {
+          const int  bin = m_Bins[ row ];
+          const float*  priors = m_Priors.data() + row * numberOfClasses;
+          double  denominator = 1e-15;
+          double  weightToDistribute = 1e-15;
+          for ( std::size_t classNumber = 0; classNumber < numberOfClasses; classNumber++ )
+            {
+            posterior[ classNumber ] = m_ConditionalIntensityDistributions[ classNumber * m_NumberOfBins + bin ] * priors[ classNumber ];
+            denominator += posterior[ classNumber ];
+            weightToDistribute += priors[ classNumber ];
+            }
+          blockMinLogLikelihood -= weightToDistribute * std::log( denominator );
+          const double  scale = weightToDistribute / denominator;
+          for ( std::size_t classNumber = 0; classNumber < numberOfClasses; classNumber++ )
+            {
+            blockHistogram[ classNumber * m_NumberOfBins + bin ] += scale * posterior[ classNumber ];
+            }
+          }
+        blockMinLogLikelihoods[ block ] = blockMinLogLikelihood;
+        } );
+
+    std::fill( histogram.begin(), histogram.end(), 0.0 );
+    double  currentMinLogLikelihood = 0.0;
+    for ( std::size_t block = 0; block < numberOfBlocks; block++ )
+      {
+      currentMinLogLikelihood += blockMinLogLikelihoods[ block ];
+      const double*  blockHistogram = blockHistograms.data() + block * histogramSize;
+      std::transform( histogram.begin(), histogram.end(), blockHistogram, histogram.begin(), std::plus<>() );
+      }
 
     // M-step
-    const Histogrammer::HistogramType&  histogram = m_Histogrammer->GetHistogram();
     m_NumberOfVoxels = 0.0;
-    for ( int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
+    for ( std::size_t classNumber = 0; classNumber < numberOfClasses; classNumber++ )
       {
-      double  numberOfVoxelsInThisClass = 1e-15;
-      for ( int binNumber = 0; binNumber < numberOfBins; binNumber++ )
-        {
-        numberOfVoxelsInThisClass += histogram[ classNumber ][ binNumber ];  
-        }  
-      for ( int binNumber = 0; binNumber < numberOfBins; binNumber++ )
-        {
-        conditionalIntensityDistributions[ classNumber ][ binNumber ] =  
-              histogram[ classNumber ][ binNumber ] / numberOfVoxelsInThisClass;  
-        }  
-       
+      const double*  classHistogram = histogram.data() + classNumber * m_NumberOfBins;
+      const double  numberOfVoxelsInThisClass = std::accumulate( classHistogram, classHistogram + m_NumberOfBins, 1e-15 );
+      std::transform( classHistogram, classHistogram + m_NumberOfBins,
+                      m_ConditionalIntensityDistributions.begin() + classNumber * m_NumberOfBins,
+                      [ & ]( double count ) { return count / numberOfVoxelsInThisClass; } );
       m_NumberOfVoxels += numberOfVoxelsInThisClass;
-      } // End loop over classes
-    m_Histogrammer->SetConditionalIntensityDistributions( conditionalIntensityDistributions );          
+      }
 
-      
     // Check convergence
-    const double  previousMinLogLikelihood = minLogLikelihood;
-    minLogLikelihood = m_Histogrammer->GetMinLogLikelihood();
-    //std::cout << "minLogLikelihood: " << minLogLikelihood << std::endl;
-    //std::cout << "m_NumberOfVoxels: " << m_NumberOfVoxels << std::endl;
-    const double  changeInCostPerVoxel = ( previousMinLogLikelihood - minLogLikelihood ) 
-                                         / static_cast< double >( m_NumberOfVoxels );
-    //std::cout << "changeInCostPerVoxel: " << changeInCostPerVoxel << std::endl;                                     
+    const double  changeInCostPerVoxel = ( minLogLikelihood - currentMinLogLikelihood ) / m_NumberOfVoxels;
+    minLogLikelihood = currentMinLogLikelihood;
     if ( changeInCostPerVoxel < 1e-3 )
       {
       break;
-      }  
-      
-    } // End loop over EM iterations  
-
-    
-    
-  //
-  if ( 0 )
-    {
-    const Histogrammer::HistogramType&  histogram = m_Histogrammer->GetHistogram();
-  
-    std::ofstream  out( "loadHistogram.m" );
-    if ( out.bad() )
-      {
-      std::cerr << "Can't open file loadHistogram.m for writing." << std::endl;
       }
+    }
 
-    out << "histogram = [ ..." << std::endl;
-    for ( int binNumber = 0; binNumber < numberOfBins; binNumber++ )
-      {
-        
-      for ( int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
-        {
-        out << histogram[ classNumber ][ binNumber ] << " ";  
-        }
-      if ( binNumber == ( numberOfBins-1 ) )
-        {
-        out << "]" << std::endl;
-        }
-      else
-        {
-        out << "; ..." << std::endl;
-        }
-      }
-    }  
-
-    
   // Now rasterize to get approximate gradients (but actual data cost is computed separately)
   Superclass::Rasterize( mesh );
-  
-  
-  // Compute Mutual Information, and add it to cost from prior
-  if ( m_MinLogLikelihoodTimesPrior == itk::NumericTraits< double >::max() )
+  if ( m_MinLogLikelihoodTimesPrior == std::numeric_limits< double >::max() )
     {
     return;
     }
-  
-  const Histogrammer::HistogramType&  histogram = m_Histogrammer->GetHistogram();
+
+  // Compute Mutual Information, and add it to cost from prior
   double  negativeMutualInformation = 0.0;
-  std::vector< double >  marginalIntensityDistribution( numberOfBins, 0.0 );  
-  for ( int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
+  std::vector< double >  marginalIntensityDistribution( m_NumberOfBins, 0.0 );
+  for ( std::size_t classNumber = 0; classNumber < numberOfClasses; classNumber++ )
     {
-    double   marginalProbabilityOfClass = 0.0;
-    for ( int binNumber = 0; binNumber < numberOfBins; binNumber++ )
+    double  marginalProbabilityOfClass = 0.0;
+    for ( int binNumber = 0; binNumber < m_NumberOfBins; binNumber++ )
       {
-      const double  jointProbability = histogram[ classNumber ][ binNumber ] / m_NumberOfVoxels + 1e-15;  
-      negativeMutualInformation -= jointProbability * log( jointProbability ); 
+      const double  jointProbability = histogram[ classNumber * m_NumberOfBins + binNumber ] / m_NumberOfVoxels + 1e-15;
+      negativeMutualInformation -= jointProbability * std::log( jointProbability );
       marginalProbabilityOfClass += jointProbability;
       marginalIntensityDistribution[ binNumber ] += jointProbability;
       }
-    negativeMutualInformation += marginalProbabilityOfClass * log( marginalProbabilityOfClass );  
+    negativeMutualInformation += marginalProbabilityOfClass * std::log( marginalProbabilityOfClass );
     }
-  for ( int binNumber = 0; binNumber < numberOfBins; binNumber++ )
+  for ( const double marginalProbabilityOfIntensity : marginalIntensityDistribution )
     {
-    const double  marginalProbabilityOfIntensity = marginalIntensityDistribution[ binNumber ];
-    negativeMutualInformation += marginalProbabilityOfIntensity * log( marginalProbabilityOfIntensity );
+    negativeMutualInformation += marginalProbabilityOfIntensity * std::log( marginalProbabilityOfIntensity );
     }
-  //std::cout << "negativeMutualInformation: " << negativeMutualInformation << std::endl;
-  //std::cout << "m_NumberOfVoxels: " << m_NumberOfVoxels << std::endl;
-  //std::cout << "priorCost: " << m_MinLogLikelihoodTimesPrior << std::endl;
-  //std::cout << "dataCost: " << m_NumberOfVoxels * negativeMutualInformation << std::endl;
 
   m_MinLogLikelihoodTimesPrior += negativeMutualInformation;
-    
-}    
-  
-    
- 
-
-//
-//
-//
-void 
-MutualInformationCostAndGradientCalculator
-::AddDataContributionOfTetrahedron( const AtlasMesh::PointType& p0,
-                                    const AtlasMesh::PointType& p1,
-                                    const AtlasMesh::PointType& p2,
-                                    const AtlasMesh::PointType& p3,
-                                    const AtlasAlphasType&  alphasInVertex0,
-                                    const AtlasAlphasType&  alphasInVertex1,
-                                    const AtlasAlphasType&  alphasInVertex2,
-                                    const AtlasAlphasType&  alphasInVertex3,
-                                    ThreadAccumDataType&  priorPlusDataCost,
-                                    AtlasPositionGradientThreadAccumType&  gradientInVertex0,
-                                    AtlasPositionGradientThreadAccumType&  gradientInVertex1,
-                                    AtlasPositionGradientThreadAccumType&  gradientInVertex2,
-                                    AtlasPositionGradientThreadAccumType&  gradientInVertex3 )
-{
-
-  // Loop over all voxels within the tetrahedron and do The Right Thing  
-  const int  numberOfClasses = alphasInVertex0.Size();
-  TetrahedronInteriorConstIterator< Histogrammer::BinnedImageType::PixelType >  
-                                                it( m_Histogrammer->GetBinnedImage(), p0, p1, p2, p3 );
-  for ( unsigned int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
-    {
-    if (alphasInVertex0[ classNumber ] != 0 || alphasInVertex1[ classNumber ] != 0 || alphasInVertex2[ classNumber ] != 0 || alphasInVertex3[ classNumber ] != 0)
-      it.AddExtraLoading( alphasInVertex0[ classNumber ], 
-                          alphasInVertex1[ classNumber ], 
-                          alphasInVertex2[ classNumber ], 
-                          alphasInVertex3[ classNumber ] );
-    }  
-    
-  for ( ; !it.IsAtEnd(); ++it )
-    {
-    const int  binNumber = it.Value();
-      
-     // Skip sentinel values
-    if ( binNumber < 0 )
-      {
-      continue;  
-      }  
-     
-      
-    //
-    double likelihood = 1e-15;
-    double  xGradientBasis = 0.0;
-    double  yGradientBasis = 0.0;
-    double  zGradientBasis = 0.0;
-    int classIdx = 0;
-    for ( unsigned int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
-      {
-      if (alphasInVertex0[ classNumber ] != 0 || alphasInVertex1[ classNumber ] != 0 || alphasInVertex2[ classNumber ] != 0 || alphasInVertex3[ classNumber ] != 0)
-	{
-        // Get the class-conditional likelihood of this class at the intensity of this pixel
-        const double classConditionalLikelihood = 
-                       m_Histogrammer->GetConditionalIntensityDistributions()[ classNumber ][ binNumber ];
-        
-        // Add contribution of the likelihood
-        likelihood += classConditionalLikelihood * it.GetExtraLoadingInterpolatedValue( classIdx );
-      
-        //
-        xGradientBasis += classConditionalLikelihood * it.GetExtraLoadingNextRowAddition( classIdx );
-        yGradientBasis += classConditionalLikelihood * it.GetExtraLoadingNextColumnAddition( classIdx );
-        zGradientBasis += classConditionalLikelihood * it.GetExtraLoadingNextSliceAddition( classIdx );
-
-        classIdx++;
-	}
-      } // End loop over all classes
-      
-      
-    //
-    xGradientBasis /= likelihood;
-    yGradientBasis /= likelihood;
-    zGradientBasis /= likelihood;
-    
-    //
-    xGradientBasis /= m_NumberOfVoxels;
-    yGradientBasis /= m_NumberOfVoxels;
-    zGradientBasis /= m_NumberOfVoxels;
-
-    // Add contribution to gradient in vertex 0
-    gradientInVertex0[ 0 ] += xGradientBasis * it.GetPi0();
-    gradientInVertex0[ 1 ] += yGradientBasis * it.GetPi0();
-    gradientInVertex0[ 2 ] += zGradientBasis * it.GetPi0();
-
-    // Add contribution to gradient in vertex 1
-    gradientInVertex1[ 0 ] += xGradientBasis * it.GetPi1();
-    gradientInVertex1[ 1 ] += yGradientBasis * it.GetPi1();
-    gradientInVertex1[ 2 ] += zGradientBasis * it.GetPi1();
-    
-    // Add contribution to gradient in vertex 2
-    gradientInVertex2[ 0 ] += xGradientBasis * it.GetPi2();
-    gradientInVertex2[ 1 ] += yGradientBasis * it.GetPi2();
-    gradientInVertex2[ 2 ] += zGradientBasis * it.GetPi2();
-    
-    // Add contribution to gradient in vertex 3
-    gradientInVertex3[ 0 ] += xGradientBasis * it.GetPi3();
-    gradientInVertex3[ 1 ] += yGradientBasis * it.GetPi3();
-    gradientInVertex3[ 2 ] += zGradientBasis * it.GetPi3();
-    
-    
-    } // End loop over all voxels within the tetrahedron
-
-  
 }
 
-
+void
+MutualInformationCostAndGradientCalculator
+::AddDataContribution( std::size_t tetrahedron,
+                       const AtlasMesh::PointType& p0,
+                       const AtlasMesh::PointType& p1,
+                       const AtlasMesh::PointType& p2,
+                       const AtlasMesh::PointType& p3,
+                       TetrahedronContribution& contribution ) const
+{
+  this->AddMixtureContribution< false >( tetrahedron, p0, p1, p2, p3, m_Voxels,
+                                         [ this ]( std::uint32_t row ) { return m_ConditionalIntensityDistributions.data() + m_Bins[ row ]; },
+                                         m_NumberOfBins, 1.0 / m_NumberOfVoxels, contribution );
+}
 
 } // end namespace kvl

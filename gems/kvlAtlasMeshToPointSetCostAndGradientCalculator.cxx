@@ -1,81 +1,35 @@
 #include "kvlAtlasMeshToPointSetCostAndGradientCalculator.h"
 
-#include <itkMath.h>
-
-
-
 namespace kvl
 {
 
-//
-//
-//
-AtlasMeshToPointSetCostAndGradientCalculator
-::AtlasMeshToPointSetCostAndGradientCalculator()
-{
-
-  m_TargetPoints = 0;
-
-}
-
-
-//
-//
-//
-AtlasMeshToPointSetCostAndGradientCalculator
-::~AtlasMeshToPointSetCostAndGradientCalculator()
-{
-}
-
-
-
-
-//
-//
-//
-void 
+void
 AtlasMeshToPointSetCostAndGradientCalculator
 ::PostProcessCostAndGradient( const AtlasMesh* mesh )
 {
-
-  // Sanity check
   if ( !m_TargetPoints )
     {
-    itkExceptionMacro( << "No target point set!" );  
-    }  
-      
-  // Get access to cost and gradient
-  double&  minLogLikelihoodTimesPrior = this->GetMinLogLikelihoodTimesPrior();
-  AtlasPositionGradientContainerType::Pointer  positionGradient = this->GetPositionGradient();
-  
-  // Loop over all points, and add contribution to cost and gradient
-  AtlasMesh::PointsContainer::ConstIterator  targetPointIt = m_TargetPoints->Begin();
-  AtlasMesh::PointsContainer::ConstIterator pointIt = mesh->GetPoints()->Begin();
-  AtlasPositionGradientContainerType::Iterator  gradientIt = positionGradient->Begin();
-  for ( ; targetPointIt != m_TargetPoints->End(); ++ targetPointIt, ++pointIt, ++gradientIt )
+    itkExceptionMacro( << "No target point set!" );
+    }
+
+  const auto&  targets = m_TargetPoints->CastToSTLConstContainer();
+  const auto&  points = mesh->GetPoints()->CastToSTLConstContainer();
+  auto&  gradient = this->GetPositionGradient()->CastToSTLContainer();
+  for ( std::size_t node = 0; node < targets.size(); node++ )
     {
-    for ( int dimensionNumber = 0; dimensionNumber < 3; dimensionNumber++ )
+    for ( int axis = 0; axis < 3; axis++ )
       {
       // Skip sentinel values (considered as missing a target value)
-      if ( targetPointIt.Value()[ dimensionNumber ] == 0 )
+      if ( targets[ node ][ axis ] == 0 )
         {
-        continue;  
+        continue;
         }
-        
-      // Add contribution to cost and gradient
-      const double  distance = pointIt.Value()[ dimensionNumber ] - targetPointIt.Value()[ dimensionNumber ];  
-      minLogLikelihoodTimesPrior += 0.5 * distance * distance;
-      gradientIt.Value()[ dimensionNumber ] += distance;    
-    
-      } // Loop over all three dimensions
-      
-      
-    } // Loop over all points
-  
-  
-  
+
+      const double  distance = points[ node ][ axis ] - targets[ node ][ axis ];
+      m_MinLogLikelihoodTimesPrior += 0.5 * distance * distance;
+      gradient[ node ][ axis ] += distance;
+      }
+    }
 }
-
-
 
 } // end namespace kvl

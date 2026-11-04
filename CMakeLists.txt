@@ -27,6 +27,19 @@ find_package(ITK 5.4 REQUIRED COMPONENTS
 # Registers the IO factories of the components above, which KvlImage relies on to read NIfTI and MGH files.
 include(${ITK_USE_FILE})
 
+include(CheckIPOSupported)
+check_ipo_supported(RESULT SAMSEG_IPO_SUPPORTED OUTPUT SAMSEG_IPO_MESSAGE LANGUAGES CXX)
+if(SAMSEG_IPO_SUPPORTED)
+  set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+endif()
+
+# The numerics never read errno or floating point exception flags, and these allow math calls to be inlined and
+# vectorized. Results are still reproducible for one build; it's only across compilers that they may round differently.
+set(SAMSEG_OPTIMIZATION_OPTIONS "")
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  set(SAMSEG_OPTIMIZATION_OPTIONS -fno-math-errno -fno-trapping-math -ffp-contract=fast -fopenmp-simd)
+endif()
+
 add_library(samseg_warnings INTERFACE)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_compile_options(samseg_warnings INTERFACE

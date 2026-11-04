@@ -1,172 +1,128 @@
 import numpy as np
-import math
+import scipy.linalg
 
-eps = np.finfo( float ).eps
+from samseg import gems
 
 
 class BiasField:
     def __init__(self, imageSize, smoothingKernelSize):
         self.fullBasisFunctions = self.getBiasFieldBasisFunctions(imageSize, smoothingKernelSize)
-        self.basisFunctions = self.fullBasisFunctions.copy()
+        self.basisFunctions = [functions.copy() for functions in self.fullBasisFunctions]
         self.coefficients = None
+        self._pairwiseBasisFunctions = None
 
-    def backprojectKroneckerProductBasisFunctions(self, kroneckerProductBasisFunctions, coefficients):
-        numberOfDimensions = len(kroneckerProductBasisFunctions)
-        Ms = np.zeros(numberOfDimensions, dtype=np.uint32)  # Number of basis functions in each dimension
-        Ns = np.zeros(numberOfDimensions, dtype=np.uint32)  # Number of basis functions in each dimension
-        transposedKroneckerProductBasisFunctions = []
-        for dimensionNumber in range(numberOfDimensions):
-            Ms[dimensionNumber] = kroneckerProductBasisFunctions[dimensionNumber].shape[1]
-            Ns[dimensionNumber] = kroneckerProductBasisFunctions[dimensionNumber].shape[0]
-            transposedKroneckerProductBasisFunctions.append(kroneckerProductBasisFunctions[dimensionNumber].T)
-        y = self.projectKroneckerProductBasisFunctions(transposedKroneckerProductBasisFunctions,
-                                                       coefficients.reshape(Ms, order='F') )
-        Y = y.reshape(Ns, order='F')
-        return Y
+    @staticmethod
+    def _project(volume, matrices):
+        # Computes W' * volume(:) with W = matrices[2] \kron matrices[1] \kron matrices[0]. The transpose of an
+        # F-ordered volume is C-contiguous, so axis 0, whose reduction shrinks the data the most, needs no copy.
+        # The result is the F-order flattening of the projected tensor.
+        n0, n1, n2 = volume.shape
+        projected = (volume.T.reshape(-1, n0) @ matrices[0]).reshape(n2, n1, -1)
+        projected = matrices[1].T @ projected
+        return (matrices[2].T @ projected.reshape(n2, -1)).ravel()
 
-    def projectKroneckerProductBasisFunctions(self, kroneckerProductBasisFunctions, T):
-        #
-        # Compute
-        #   c = W' * t
-        # where
-        #   W = W{ numberOfDimensions } \kron W{ numberOfDimensions-1 } \kron ... W{ 1 }
-        # and
-        #   t = T( : )
-        numberOfDimensions = len(kroneckerProductBasisFunctions)
-        currentSizeOfT = list(T.shape)
-        for dimensionNumber in range(numberOfDimensions):
-            # Reshape into 2-D, do the work in the first dimension, and shape into N-D
-            T = T.reshape((currentSizeOfT[0], -1), order='F')
-            T = ( kroneckerProductBasisFunctions[dimensionNumber] ).T @ T
-            currentSizeOfT[0] = kroneckerProductBasisFunctions[dimensionNumber].shape[1]
-            T = T.reshape(currentSizeOfT, order='F')
-            # Shift dimension
-            currentSizeOfT = currentSizeOfT[1:] + [currentSizeOfT[0]]
-            T = np.rollaxis(T, 0, 3)
-        # Return result as vector
-        coefficients = T.flatten(order='F')
-        return coefficients
+    @staticmethod
+    def _backproject(coefficients, matrices):
+        # Computes W * coefficients, the mirror image of _project. The result is F-ordered.
+        M0, M1, M2 = (functions.shape[1] for functions in matrices)
+        n0, n1, n2 = (functions.shape[0] for functions in matrices)
+        expanded = matrices[2] @ coefficients.reshape(M2, -1)
+        expanded = matrices[1] @ expanded.reshape(n2, M1, M0)
+        return (expanded.reshape(-1, M0) @ matrices[0].T).reshape(n2, n1, n0).T
 
-    def computePrecisionOfKroneckerProductBasisFunctions(self, kroneckerProductBasisFunctions, B):
-        #
-        # Compute
-        #   H = W' * diag( B ) * W
-        # where
-        #   W = W{ numberOfDimensions } \kron W{ numberOfDimensions-1 } \kron ... W{ 1 }
-        # and B is a weight matrix
-        numberOfDimensions = len( kroneckerProductBasisFunctions )
-
-        # Compute a new set of basis functions (point-wise product of each combination of pairs) so that we can
-        # easily compute a mangled version of the result
-        Ms = np.zeros( numberOfDimensions, dtype=np.uint32) # Number of basis functions in each dimension
-        hessianKroneckerProductBasisFunctions = {}
-        for dimensionNumber in range(numberOfDimensions):
-            M = kroneckerProductBasisFunctions[dimensionNumber].shape[1]
-            A = kroneckerProductBasisFunctions[dimensionNumber]
-            hessianKroneckerProductBasisFunctions[dimensionNumber] = np.kron( np.ones( (1, M )), A ) * np.kron( A, np.ones( (1, M) ) )
-            Ms[dimensionNumber] = M
-        result = self.projectKroneckerProductBasisFunctions( hessianKroneckerProductBasisFunctions, B )
-        new_shape = list(np.kron( Ms, [ 1, 1 ] ))
-        new_shape.reverse()
-        result = result.reshape(new_shape)
-        permutationIndices = np.hstack((2 * np.r_[: numberOfDimensions ], 2 * np.r_[: numberOfDimensions ] +1))
-        result = np.transpose(result, permutationIndices)
-        precisionMatrix = result.reshape( ( np.prod( Ms ), np.prod( Ms ) ) )
-        return precisionMatrix
+    def _getPrecision(self, weights):
+        # Computes W' * diag( weights ) * W. Pointwise products of each pair of basis functions turn this into a single
+        # projection. These products are symmetric in the two basis functions, so only the unique ones go through it.
+        if self._pairwiseBasisFunctions is None:
+            self._pairwiseBasisFunctions = []
+            uniquePairs = []
+            for functions in self.basisFunctions:
+                M = functions.shape[1]
+                first, second = np.triu_indices(M)
+                self._pairwiseBasisFunctions.append(functions[:, first] * functions[:, second])
+                pairs = np.empty((M, M), dtype=int)
+                pairs[first, second] = pairs[second, first] = np.arange(first.size)
+                uniquePairs.append(pairs)
+            # For each pair of 3-D basis functions, the position of its product in the projected tensor
+            M0, M1, M2 = (pairs.shape[0] for pairs in uniquePairs)
+            size = M0 * M1 * M2
+            i2, i1, i0 = np.unravel_index(np.arange(size), (M2, M1, M0))
+            positions = (uniquePairs[2][np.ix_(i2, i2)], uniquePairs[1][np.ix_(i1, i1)], uniquePairs[0][np.ix_(i0, i0)])
+            self._uniquePairPositions = np.ravel_multi_index(positions, (uniquePairs[2].max() + 1, uniquePairs[1].max() + 1, uniquePairs[0].max() + 1))
+        return self._project(weights, self._pairwiseBasisFunctions)[self._uniquePairPositions]
 
     def getBiasFieldBasisFunctions(self, imageSize, smoothingKernelSize):
         # Our bias model is a linear combination of a set of basis functions. We are using so-called
         # "DCT-II" basis functions, i.e., the lowest few frequency components of the Discrete Cosine
         # Transform.
         biasFieldBasisFunctions = []
-
-        for dimensionNumber in range(3):
-            N = imageSize[dimensionNumber]
-            delta = smoothingKernelSize[dimensionNumber]
-            M = math.ceil(N / delta) + 1
+        for N, delta in zip(imageSize, smoothingKernelSize):
+            M = int(np.ceil(N / delta)) + 1
             Nvirtual = (M - 1) * delta
-            js = [(index + 0.5) * math.pi / Nvirtual for index in range(N)]
-            scaling = [math.sqrt(2 / Nvirtual)] * M
-            scaling[0] /= math.sqrt(2)
-            A = np.array([[math.cos(freq * m) * scaling[m] for m in range(M)] for freq in js])
-            biasFieldBasisFunctions.append(A)
-
+            scaling = np.full(M, np.sqrt(2 / Nvirtual))
+            scaling[0] /= np.sqrt(2)
+            frequencies = (np.arange(N) + 0.5) * np.pi / Nvirtual
+            biasFieldBasisFunctions.append(np.cos(np.outer(frequencies, np.arange(M))) * scaling)
         return biasFieldBasisFunctions
 
     def getBiasFields(self, mask=None):
-        #
         numberOfContrasts = self.coefficients.shape[-1]
-        imageSize = tuple([functions.shape[0] for functions in self.basisFunctions])
+        imageSize = tuple(functions.shape[0] for functions in self.basisFunctions)
         biasFields = np.zeros(imageSize + (numberOfContrasts,), order='F')
         for contrastNumber in range(numberOfContrasts):
-            biasField = self.backprojectKroneckerProductBasisFunctions(
-                self.basisFunctions, self.coefficients[:, contrastNumber])
-            if mask is not None:
-                biasField *= mask
-            biasFields[:, :, :, contrastNumber] = biasField
-
+            biasField = self._backproject(self.coefficients[:, contrastNumber], self.basisFunctions)
+            biasFields[:, :, :, contrastNumber] = biasField if mask is None else biasField * mask
         return biasFields
 
-    def fitBiasFieldParameters(self, imageBuffers, gaussianPosteriors, means, variances, mask):
+    def getCorrectedData(self, maskedImages, voxels, data=None):
+        # The (voxels x contrasts) images at the given F-order voxel indices minus the bias fields, optionally in an
+        # existing array to save reallocating it
+        if data is None:
+            data = np.empty_like(maskedImages)
+        W0, W1, W2 = self.basisFunctions
+        for contrastNumber, coefficients in enumerate(self.coefficients.T):
+            expanded = W2 @ coefficients.reshape(W2.shape[1], -1)
+            rowCoefficients = W1 @ expanded.reshape(W2.shape[0], W1.shape[1], W0.shape[1])
+            gems.subtract_bias_field(maskedImages, contrastNumber, rowCoefficients, W0, voxels, data)
+        return data
 
+    def fitBiasFieldParameters(self, maskedImages, priors, means, variances, voxels, imageSize):
         # Bias field correction: implements Eq. 8 in the paper
         #    Van Leemput, "Automated Model-based Bias Field Correction of MR Images of the Brain", IEEE TMI 1999
-
-        #
-        numberOfGaussians = means.shape[0]
         numberOfContrasts = means.shape[1]
-        numberOfBasisFunctions = [functions.shape[1] for functions in self.basisFunctions]
-        numberOf3DBasisFunctions = np.prod(numberOfBasisFunctions)
+        numberOf3DBasisFunctions = np.prod([functions.shape[1] for functions in self.basisFunctions])
+        systemSize = numberOf3DBasisFunctions * numberOfContrasts
 
-        # Set up the linear system lhs * x = rhs
-        precisions = np.zeros_like(variances)
-        for gaussianNumber in range(numberOfGaussians):
-            precisions[gaussianNumber, :, :] = np.linalg.inv(variances[gaussianNumber, :, :]).reshape(
-                (1, numberOfContrasts, numberOfContrasts))
+        def contrastRange(contrast):
+            return slice(contrast * numberOf3DBasisFunctions, (contrast + 1) * numberOf3DBasisFunctions)
 
-        lhs = np.zeros((numberOf3DBasisFunctions * numberOfContrasts,
-                        numberOf3DBasisFunctions * numberOfContrasts))  # left-hand side of linear system
-        rhs = np.zeros((numberOf3DBasisFunctions * numberOfContrasts, 1))  # right-hand side of linear system
-        weightsImageBuffer = np.zeros(mask.shape)
-        tmpImageBuffer = np.zeros(mask.shape)
-        for contrastNumber1 in range(numberOfContrasts):
-            # logger.debug('third time contrastNumber=%d', contrastNumber)
-            contrast1Indices = np.arange(0, numberOf3DBasisFunctions) + \
-                               contrastNumber1 * numberOf3DBasisFunctions
+        # precisions are symmetric, so only the upper triangle of contrast pairs needs its weights and lhs block
+        precisions = np.linalg.inv(variances)
+        firstContrasts, secondContrasts = np.triu_indices(numberOfContrasts)
+        numberOfPairs = firstContrasts.size
+        terms = priors.compute_bias_field_terms(np.ascontiguousarray(maskedImages), np.ascontiguousarray(precisions[:, firstContrasts, secondContrasts]),
+                                                np.einsum('gij,gj->gi', precisions, means), firstContrasts.tolist(), secondContrasts.tolist())
 
-            tmp = np.zeros(gaussianPosteriors.shape[0])
-            for contrastNumber2 in range(numberOfContrasts):
-                contrast2Indices = np.arange(0, numberOf3DBasisFunctions) + \
-                                   contrastNumber2 * numberOf3DBasisFunctions
+        lhs = np.empty((systemSize, systemSize))
+        rhs = np.empty(systemSize)
+        volume = np.zeros(imageSize, order='F')
+        for pair, (contrast1, contrast2) in enumerate(zip(firstContrasts, secondContrasts)):
+            gems.scatter_to_volume(terms, pair, voxels, volume)
+            block = self._getPrecision(volume)
+            lhs[contrastRange(contrast1), contrastRange(contrast2)] = block
+            lhs[contrastRange(contrast2), contrastRange(contrast1)] = block.T
 
-                classSpecificWeights = gaussianPosteriors * precisions[:, contrastNumber1, contrastNumber2]
-                weights = np.sum(classSpecificWeights, 1)
+        for contrast in range(numberOfContrasts):
+            gems.scatter_to_volume(terms, numberOfPairs + contrast, voxels, volume)
+            rhs[contrastRange(contrast)] = self._project(volume, self.basisFunctions)
 
-                # Build up stuff needed for rhs
-                predicted = np.sum(classSpecificWeights * means[:, contrastNumber2], 1) / (weights + eps)
-                residue = imageBuffers[mask, contrastNumber2] - predicted
-                tmp += weights * residue
-
-                # Fill in submatrix of lhs
-                weightsImageBuffer[mask] = weights
-                lhs[np.ix_(contrast1Indices, contrast2Indices)] \
-                    = self.computePrecisionOfKroneckerProductBasisFunctions(self.basisFunctions,
-                                                                       weightsImageBuffer)
-
-            tmpImageBuffer[mask] = tmp
-            rhs[contrast1Indices] = self.projectKroneckerProductBasisFunctions(self.basisFunctions,
-                                                                          tmpImageBuffer).reshape(-1, 1)
-
-        # Solve the linear system x = lhs \ rhs
-        solution = np.linalg.solve(lhs, rhs)
-
-        #
-        self.coefficients = solution.reshape((numberOfContrasts, numberOf3DBasisFunctions)).transpose()
+        # The system is the normal equations of a weighted least-squares problem, so symmetric positive definite
+        solution = scipy.linalg.solve(lhs, rhs, assume_a='pos', check_finite=False)
+        self.coefficients = solution.reshape((numberOfContrasts, numberOf3DBasisFunctions)).T
 
     def setBiasFieldCoefficients(self, coefficients):
         self.coefficients = coefficients
 
     def downSampleBasisFunctions(self, downSamplingFactors):
-        self.basisFunctions = [np.array(biasFieldBasisFunction[::downSamplingFactor])
-                                        for biasFieldBasisFunction, downSamplingFactor in
-                                        zip(self.fullBasisFunctions, downSamplingFactors)]
+        self.basisFunctions = [functions[::factor].copy() for functions, factor in zip(self.fullBasisFunctions, downSamplingFactors)]
+        self._pairwiseBasisFunctions = None

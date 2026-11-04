@@ -13,49 +13,33 @@ eps = np.finfo(float).eps
 
 class Samseg:
     # Subclasses own initialization and preprocessing: they must set imageBuffers, mask, transform,
-    # voxelSpacing, probabilisticAtlas, modelSpecifications, optimizationOptions and visualizer.
+    # voxelSpacing, probabilisticAtlas, modelSpecifications and optimizationOptions.
 
     def fitModel(self):
-        # =======================================================================================
-        #
-        # Parameter estimation
-        #
-        # =======================================================================================
         self.initializeBiasField()
         self.initializeGMM()
         self.estimateModelParameters()
 
     def getDownSampledModel(self, atlasFileName, downSamplingFactors):
-
-        # Downsample the images and basis functions
-        numberOfContrasts = self.imageBuffers.shape[-1]
-        downSampledMask = self.mask[::downSamplingFactors[0], ::downSamplingFactors[1], ::downSamplingFactors[2]]
-        downSampledImageBuffers = np.zeros(downSampledMask.shape + (numberOfContrasts,), order='F')
-        for contrastNumber in range(numberOfContrasts):
-            # logger.debug('first time contrastNumber=%d', contrastNumber)
-            downSampledImageBuffers[:, :, :, contrastNumber] = self.imageBuffers[::downSamplingFactors[0],
-                                                               ::downSamplingFactors[1],
-                                                               ::downSamplingFactors[2],
-                                                               contrastNumber]
+        step = tuple(slice(None, None, int(factor)) for factor in downSamplingFactors)
+        downSampledMask = self.mask[step]
+        downSampledImageBuffers = np.asfortranarray(self.imageBuffers[step], dtype=float)
 
         # Compute the resulting transform, taking into account the downsampling
-        downSamplingTransformMatrix = np.diag(1. / downSamplingFactors)
-        downSamplingTransformMatrix = np.pad(downSamplingTransformMatrix, (0, 1), mode='constant', constant_values=0)
-        downSamplingTransformMatrix[3][3] = 1
+        downSamplingTransformMatrix = np.diag(np.append(1. / downSamplingFactors, 1.))
         downSampledTransform = gems.KvlTransform(requireNumpyArray(downSamplingTransformMatrix @ self.transform.as_numpy_array))
 
-        # Get the mesh
-        downSampledMesh, downSampledInitialDeformationApplied = self.probabilisticAtlas.getMesh(atlasFileName,
-                                                                             downSampledTransform,
-                                                                             self.modelSpecifications.K,
-                                                                             self.deformation,
-                                                                             self.deformationAtlasFileName,
-                                                                             returnInitialDeformationApplied=True)
+        downSampledMesh, downSampledInitialDeformationApplied = self.probabilisticAtlas.getMesh(
+            atlasFileName,
+            downSampledTransform,
+            self.modelSpecifications.K,
+            self.deformation,
+            self.deformationAtlasFileName,
+            returnInitialDeformationApplied=True)
 
         return downSampledImageBuffers, downSampledMask, downSampledMesh, downSampledInitialDeformationApplied, downSampledTransform
 
     def initializeBiasField(self):
-
         # Our bias model is a linear combination of a set of basis functions. We are using so-called "DCT-II" basis functions,
         # i.e., the lowest few frequency components of the Discrete Cosine Transform.
         self.biasField = BiasField(self.imageBuffers.shape[0:3],
@@ -78,7 +62,6 @@ class Samseg:
         self.classFractions, _ = kvlGetMergingFractionsTable(self.modelSpecifications.names,
                                                              self.modelSpecifications.sharedGMMParameters)
 
-        # Parameter initialization.
         self.gmm = GMM(numberOfGaussiansPerClass, numberOfContrasts=self.imageBuffers.shape[-1],
                        useDiagonalCovarianceMatrices=self.modelSpecifications.useDiagonalCovarianceMatrices)
 
@@ -87,16 +70,12 @@ class Samseg:
                                 skipGMMParameterEstimationInFirstIteration=False,
                                 skipBiasFieldParameterEstimationInFirstIteration=True):
 
-        #
         logger = logging.getLogger(__name__)
         self.optimizationSummary = []
 
-        # Convert optimizationOptions from dictionary into something more convenient to access
         optimizationOptions = Specification(self.optimizationOptions)
-        source = optimizationOptions.multiResolutionSpecification
-        optimizationOptions.multiResolutionSpecification = []
-        for levelNumber in range(len(source)):
-            optimizationOptions.multiResolutionSpecification.append(Specification(source[levelNumber]))
+        optimizationOptions.multiResolutionSpecification = [Specification(level) for level in
+                                                            optimizationOptions.multiResolutionSpecification]
         print('====================')
         print(optimizationOptions)
         print('====================')
@@ -104,70 +83,58 @@ class Samseg:
         self.deformation, self.deformationAtlasFileName = initialDeformation, initialDeformationAtlasFileName
         self.biasField.setBiasFieldCoefficients(initialBiasFieldCoefficients)
 
-        # Loop over resolution levels
-        numberOfMultiResolutionLevels = len(optimizationOptions.multiResolutionSpecification)
-        for multiResolutionLevel in range(numberOfMultiResolutionLevels):
-
+        for multiResolutionLevel, level in enumerate(optimizationOptions.multiResolutionSpecification):
             logger.debug('multiResolutionLevel=%d', multiResolutionLevel)
-            self.visualizer.start_movie(window_id='Mesh deformation (level ' + str(multiResolutionLevel) + ')',
-                                        title='Mesh Deformation - the movie (level ' + str(multiResolutionLevel) + ')')
 
-            maximumNumberOfIterations = optimizationOptions.multiResolutionSpecification[
-                multiResolutionLevel].maximumNumberOfIterations
-            estimateBiasField = optimizationOptions.multiResolutionSpecification[multiResolutionLevel].estimateBiasField
             historyOfCost = [1 / eps]
-            logger.debug('maximumNumberOfIterations: %d', maximumNumberOfIterations)
+            logger.debug('maximumNumberOfIterations: %d', level.maximumNumberOfIterations)
 
             # Downsample the images, the mask, the mesh, and the bias field basis functions (integer)
             logger.debug('Setting up downsampled model')
-            downSamplingFactors = np.uint32(np.round(optimizationOptions.multiResolutionSpecification
-                                                     [
-                                                         multiResolutionLevel].targetDownsampledVoxelSpacing / self.voxelSpacing))
+            downSamplingFactors = np.uint32(np.round(level.targetDownsampledVoxelSpacing / self.voxelSpacing))
             downSamplingFactors[downSamplingFactors < 1] = 1
 
             downSampledImageBuffers, downSampledMask, downSampledMesh, downSampledInitialDeformationApplied, \
-            downSampledTransform = self.getDownSampledModel(
-                optimizationOptions.multiResolutionSpecification[multiResolutionLevel].atlasFileName,
-                downSamplingFactors)
+                downSampledTransform = self.getDownSampledModel(level.atlasFileName, downSamplingFactors)
             self.biasField.downSampleBasisFunctions(downSamplingFactors)
 
             # Also downsample the strength of the hyperprior, if any
             self.gmm.downsampledHyperparameters(downSamplingFactors)
 
             # Save initial position at the start of this multi-resolution level
-            initialNodePositions = downSampledMesh.points
             initialNodePositionsInTemplateSpace = self.probabilisticAtlas.mapPositionsFromSubjectToTemplateSpace(
-                initialNodePositions, downSampledTransform)
+                downSampledMesh.points, downSampledTransform)
 
             # Set priors in mesh to the merged (super-structure) ones
-            mergedAlphas = kvlMergeAlphas(downSampledMesh.alphas, self.classFractions)
-            downSampledMesh.alphas = mergedAlphas
+            downSampledMesh.alphas = kvlMergeAlphas(downSampledMesh.alphas, self.classFractions)
 
-            #
-            self.visualizer.show(mesh=downSampledMesh, images=downSampledImageBuffers,
-                                 window_id='Mesh deformation (level ' + str(multiResolutionLevel) + ')',
-                                 title='Mesh Deformation (level ' + str(multiResolutionLevel) + ')')
+            # Voxels are kept in F order, the order of the rasterized and bias field volumes. Indexing those with a
+            # boolean mask would walk them in C order, against the memory layout.
+            voxels = np.flatnonzero(downSampledMask.ravel(order='F'))
+            numberOfVoxels = voxels.size
+            voxelSelection = gems.KvlVoxelSelection(downSampledMask.shape, voxels)
+            maskedImages = np.ascontiguousarray(downSampledImageBuffers.reshape(-1, downSampledImageBuffers.shape[-1], order='F')[voxels])
+            del downSampledImageBuffers
+            classLikelihoods = None
+            downSampledData = None
 
             # Main iteration loop over both EM and deformation
-            for iterationNumber in range(maximumNumberOfIterations):
+            for iterationNumber in range(level.maximumNumberOfIterations):
                 print('iterationNumber: %d' % iterationNumber)
 
                 # Part I: estimate Gaussian mixture model parameters, as well as bias field parameters using EM.
 
                 # Get the priors at the current mesh position
-                tmp = downSampledMesh.rasterize(downSampledMask.shape, -1)
-                downSampledClassPriors = tmp[downSampledMask] / 65535
+                downSampledClassPriors = downSampledMesh.rasterize_priors(voxelSelection)
 
                 # Initialize the model parameters if needed
                 if self.gmm.means is None:
-                    self.gmm.initializeGMMParameters(downSampledImageBuffers[downSampledMask, :],
-                                                     downSampledClassPriors)
+                    self.gmm.initializeGMMParameters(maskedImages, downSampledClassPriors)
 
                 if self.biasField.coefficients is None:
                     numberOfBasisFunctions = [functions.shape[1] for functions in self.biasField.basisFunctions]
-                    numberOfContrasts = downSampledImageBuffers.shape[-1]
-                    initialBiasFieldCoefficients = np.zeros((np.prod(numberOfBasisFunctions), numberOfContrasts))
-                    self.biasField.setBiasFieldCoefficients(initialBiasFieldCoefficients)
+                    self.biasField.setBiasFieldCoefficients(
+                        np.zeros((np.prod(numberOfBasisFunctions), maskedImages.shape[-1])))
 
                 # Start EM iterations
                 historyOfEMCost = [1 / eps]
@@ -178,49 +145,34 @@ class Samseg:
 
                     # Precompute intensities after bias field correction for later use (really only caching something that
                     # doesn't really figure in the model
-                    downSampledBiasFields = self.biasField.getBiasFields(downSampledMask)
-                    downSampledData = downSampledImageBuffers[downSampledMask, :] - downSampledBiasFields[
-                                                                                    downSampledMask, :]
-                    self.visualizer.show(image_list=[downSampledBiasFields[..., i]
-                                                     for i in range(downSampledBiasFields.shape[-1])],
-                                         auto_scale=True, window_id='bias field', title='Bias Fields')
+                    downSampledData = self.biasField.getCorrectedData(maskedImages, voxels, downSampledData)
 
-                    # E-step: compute the downSampledGaussianPosteriors based on the current parameters
-                    downSampledGaussianPosteriors, minLogLikelihood = self.gmm.getGaussianPosteriors(downSampledData,
-                                                                                                     downSampledClassPriors)
+                    # E-step: compute the posteriors based on the current parameters. These stay with the priors,
+                    # with only the statistics returned, unless the bias field update is going to need them.
+                    updateBiasField = level.estimateBiasField and not ((iterationNumber == 0)
+                                                                       and skipBiasFieldParameterEstimationInFirstIteration)
+                    statistics, minLogLikelihood = self.gmm.computePosteriors(downSampledData, downSampledClassPriors, updateBiasField)
 
                     # Compute the log-posterior of the model parameters, and check for convergence
                     minLogGMMParametersPrior = self.gmm.evaluateMinLogPriorOfGMMParameters()
 
                     historyOfEMCost.append(minLogLikelihood + minLogGMMParametersPrior)
-                    self.visualizer.plot(historyOfEMCost[1:], window_id='history of EM cost',
-                                         title='History of EM Cost (level: ' + str(multiResolutionLevel) +
-                                               ' iteration: ' + str(iterationNumber) + ')')
                     EMIterationNumber += 1
-                    changeCostEMPerVoxel = (historyOfEMCost[-2] - historyOfEMCost[-1]) / downSampledData.shape[0]
-                    changeCostEMPerVoxelThreshold = optimizationOptions.absoluteCostPerVoxelDecreaseStopCriterion
-                    if (EMIterationNumber == 100) or (changeCostEMPerVoxel < changeCostEMPerVoxelThreshold):
-                        # Converged
+                    changeCostEMPerVoxel = (historyOfEMCost[-2] - historyOfEMCost[-1]) / numberOfVoxels
+                    if (EMIterationNumber == 100) or (changeCostEMPerVoxel < optimizationOptions.absoluteCostPerVoxelDecreaseStopCriterion):
                         print('EM converged!')
                         break
 
                     # M-step: update the model parameters based on the current posterior
-                    #
-                    # First the mixture model parameters
                     if not ((iterationNumber == 0) and skipGMMParameterEstimationInFirstIteration):
-                        self.gmm.fitGMMParameters(downSampledData, downSampledGaussianPosteriors)
+                        self.gmm.fitGMMParameters(statistics, numberOfVoxels)
 
-                    # Now update the parameters of the bias field model.
-                    if (estimateBiasField and not ((iterationNumber == 0)
-                                                   and skipBiasFieldParameterEstimationInFirstIteration)):
-                        self.biasField.fitBiasFieldParameters(downSampledImageBuffers, downSampledGaussianPosteriors,
-                                                              self.gmm.means, self.gmm.variances, downSampledMask)
-                    # End test if bias field update
-
-                # End loop over EM iterations
-                historyOfEMCost = historyOfEMCost[1:]
+                    if updateBiasField:
+                        self.biasField.fitBiasFieldParameters(maskedImages, downSampledClassPriors,
+                                                              self.gmm.means, self.gmm.variances, voxels, downSampledMask.shape)
 
                 # Part II: update the position of the mesh nodes for the current mixture model and bias field parameter estimates
+                classLikelihoods = self.gmm.getClassLikelihoods(downSampledData, classLikelihoods)
                 optimizationParameters = {
                     'Verbose': optimizationOptions.verbose,
                     'MaximalDeformationStopCriterion': optimizationOptions.maximalDeformationStopCriterion,
@@ -228,51 +180,28 @@ class Samseg:
                     'MaximumNumberOfIterations': optimizationOptions.maximumNumberOfDeformationIterations,
                     'BFGS-MaximumMemoryLength': optimizationOptions.BFGSMaximumMemoryLength
                 }
-                historyOfDeformationCost, historyOfMaximalDeformation, maximalDeformationApplied, minLogLikelihoodTimesDeformationPrior = \
-                    self.probabilisticAtlas.deformMesh(downSampledMesh, downSampledTransform, downSampledData,
-                                                       downSampledMask,
-                                                       self.gmm.means, self.gmm.variances, self.gmm.mixtureWeights,
-                                                       self.gmm.numberOfGaussiansPerClass, optimizationParameters)
+                maximalDeformationApplied, minLogLikelihoodTimesDeformationPrior = \
+                    self.probabilisticAtlas.deformMesh(downSampledMesh, downSampledTransform,
+                                                       classLikelihoods, voxelSelection, optimizationParameters)
 
-                # print summary of iteration
                 print('maximalDeformationApplied: %.4f' % maximalDeformationApplied)
                 print('=======================================================')
-                self.visualizer.show(mesh=downSampledMesh, images=downSampledImageBuffers,
-                                     window_id='Mesh deformation (level ' + str(multiResolutionLevel) + ')',
-                                     title='Mesh Deformation (level ' + str(multiResolutionLevel) + ')')
 
                 # Check for convergence
                 historyOfCost.append(minLogLikelihoodTimesDeformationPrior + minLogGMMParametersPrior)
-                self.visualizer.plot(historyOfCost[1:],
-                                     window_id='history of cost (level ' + str(multiResolutionLevel) + ')',
-                                     title='History of Cost (level ' + str(multiResolutionLevel) + ')')
-                previousCost = historyOfCost[-2]
                 currentCost = historyOfCost[-1]
-                costChange = previousCost - currentCost
-                perVoxelDecrease = costChange / np.count_nonzero(downSampledMask)
-                perVoxelDecreaseThreshold = optimizationOptions.absoluteCostPerVoxelDecreaseStopCriterion
-                if perVoxelDecrease < perVoxelDecreaseThreshold:
+                perVoxelDecrease = (historyOfCost[-2] - currentCost) / numberOfVoxels
+                if perVoxelDecrease < optimizationOptions.absoluteCostPerVoxelDecreaseStopCriterion:
                     break
 
-            # End loop over coordinate descent optimization (intensity model parameters vs. atlas deformation)
 
-            # Visualize the mesh deformation across iterations
-            self.visualizer.show_movie(window_id='Mesh deformation (level ' + str(multiResolutionLevel) + ')')
-
-            # Log the final per-voxel cost
             self.optimizationSummary.append({'numberOfIterations': iterationNumber + 1,
-                                             'perVoxelCost': currentCost / np.count_nonzero(downSampledMask)})
-
-            # Get the final node positions
-            finalNodePositions = downSampledMesh.points
+                                             'perVoxelCost': currentCost / numberOfVoxels})
 
             # Transform back in template space (i.e., undoing the affine registration that we applied), and save for later usage
             finalNodePositionsInTemplateSpace = self.probabilisticAtlas.mapPositionsFromSubjectToTemplateSpace(
-                finalNodePositions, downSampledTransform)
+                downSampledMesh.points, downSampledTransform)
 
             # Record deformation delta here in lieu of maintaining history
             self.deformation = finalNodePositionsInTemplateSpace - initialNodePositionsInTemplateSpace + downSampledInitialDeformationApplied
-            self.deformationAtlasFileName = optimizationOptions.multiResolutionSpecification[
-                multiResolutionLevel].atlasFileName
-
-        # End resolution level loop
+            self.deformationAtlasFileName = level.atlasFileName

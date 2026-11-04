@@ -6,8 +6,6 @@ from .utilities import requireNumpyArray
 
 
 def getOptimizationOptions(atlasDir, userOptimizationOptions={}):
-
-    # Create default optimization options as a dictionary
     optimizationOptions = {
         'maximumNumberOfDeformationIterations': 20,
         'absoluteCostPerVoxelDecreaseStopCriterion': 1e-4,
@@ -18,13 +16,11 @@ def getOptimizationOptions(atlasDir, userOptimizationOptions={}):
         'BFGSMaximumMemoryLength': 12,
         'multiResolutionSpecification': [
             {
-                # level 1
                 'atlasFileName': os.path.join(atlasDir, 'atlas_level1.txt.gz'),
                 'targetDownsampledVoxelSpacing': 2.0,
                 'maximumNumberOfIterations': 100,
                 'estimateBiasField': True
             }, {
-                # level 2
                 'atlasFileName': os.path.join(atlasDir, 'atlas_level2.txt.gz'),
                 'targetDownsampledVoxelSpacing': 1.0,
                 'maximumNumberOfIterations': 100,
@@ -38,34 +34,25 @@ def getOptimizationOptions(atlasDir, userOptimizationOptions={}):
     userOptimizationOptionsCopy = userOptimizationOptions.copy()
     key = 'multiResolutionSpecification'
     if key in userOptimizationOptionsCopy:
-        userList = userOptimizationOptionsCopy[key]
+        userList = userOptimizationOptionsCopy.pop(key)
         defaultList = optimizationOptions[key]
-        for levelNumber in range(len(defaultList)):
-            if levelNumber < len(userList):
-                defaultList[levelNumber].update(userList[levelNumber])
-            else:
-                del defaultList[levelNumber]
-        del userOptimizationOptionsCopy[key]
+        for default, user in zip(defaultList, userList):
+            default.update(user)
+        del defaultList[len(userList):]
     optimizationOptions.update(userOptimizationOptionsCopy)
 
     return optimizationOptions
 
 
 def writeImage(fileName, buffer, cropping, example):
-
-    # Write un-cropped image to file
     uncroppedBuffer = np.zeros(example.getImageBuffer().shape, dtype=np.float32, order='F')
     uncroppedBuffer[cropping] = buffer
     gems.KvlImage(requireNumpyArray(uncroppedBuffer)).write(fileName, example.transform_matrix)
 
 
 def logTransform(imageBuffers, mask):
-
-    logImageBuffers = imageBuffers.copy().astype( 'float' )
-    logImageBuffers[ logImageBuffers == 1 ] += 1e-5 # Voxels with zero values but inside the mask 
-                                                    # should not be skipped in the C++ code!
+    logImageBuffers = imageBuffers.astype(float)
+    # Voxels with zero values but inside the mask should not be skipped in the C++ code!
+    logImageBuffers[logImageBuffers == 1] += 1e-5
     logImageBuffers[np.logical_not(mask), :] = 1
-    logImageBuffers = np.log(logImageBuffers)
-
-    #
-    return logImageBuffers
+    return np.log(logImageBuffers)
