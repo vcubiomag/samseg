@@ -3,179 +3,85 @@
 
 #include "kvlTetrahedronInteriorConstIterator.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+
 namespace kvl
 {
 
-
 //
 //
-//  
+//
 template< typename TPixel >
 TetrahedronInteriorConstIterator< TPixel >
 ::TetrahedronInteriorConstIterator( const ImageType *ptr,
-                                    const PointType& p0, 
-                                    const PointType& p1, 
-                                    const PointType& p2, 
+                                    const PointType& p0,
+                                    const PointType& p1,
+                                    const PointType& p2,
                                     const PointType& p3 )
-#ifndef USING_STATIC_ARRAY
-: Superclass( ptr, RegionType() ), 
-  m_InterpolatedValues( 4 ), 
-  m_NextRowAdditions( 4 ), 
-  m_NextColumnAdditions( 4 ), 
-  m_NextSliceAdditions( 4 ),
-  m_ColumnBeginInterpolatedValues( 4 ),
-  m_SliceBeginInterpolatedValues( 4 )
-#else
-: Superclass()  //Superclass( ptr, RegionType() )
-#endif
 {
-  
-#ifdef GEMS_DEBUG_RASTERIZE_VOXEL_COUNT
-  m_totalVoxel = 0;
-  m_totalVoxelInTetrahedron = 0;
+
+  m_Buffer = ptr->GetBufferPointer();
+  m_BufferBegin = ptr->GetBufferedRegion().GetIndex();
+  for ( int i = 0; i < 3; i++ )
+    {
+    m_BufferEnd[ i ] = m_BufferBegin[ i ] + ptr->GetBufferedRegion().GetSize()[ i ];
+    m_OffsetTable[ i ] = ptr->GetOffsetTable()[ i ];
+    }
+  m_Position = m_Buffer;
+  m_IsAtEnd = true;
+
+  m_NumberOfLoadings = 4;
+#ifndef USING_STATIC_ARRAY
+  m_InterpolatedValues.resize( 4 );
+  m_NextRowAdditions.resize( 4 );
+  m_NextColumnAdditions.resize( 4 );
+  m_NextSliceAdditions.resize( 4 );
+  m_ReferenceValues.resize( 4 );
 #endif
-
-  // ============================================================================================
-  //
-  // Part I: Compute a valid bounding box around the tethradron specified by vertices (p0,p1,p2,p3). 
-  // If the tetradron falls outside the buffered image region, the bounding box is clipped accordingly
-  //
-  // ============================================================================================
-  typedef typename ImageType::RegionType   RegionType;
-  typedef typename RegionType::IndexType  IndexType;
-  typedef typename IndexType::IndexValueType  IndexValueType;
-  typedef typename RegionType::SizeType  SizeType;
-  typedef typename SizeType::SizeValueType  SizeValueType;
-  
-  // Compute the coordinates of the lower corner of the bounding box around the tetradron
-  PointType  lowerCorner = p0;
-  for ( int i = 0; i < 3; i++ )
+  for ( int loadingNumber = 0; loadingNumber < 4; loadingNumber++ )
     {
-    if ( p1[ i ] < lowerCorner[ i ] )
-      {
-      lowerCorner[ i ] = p1[ i ];  
-      }  
-    if ( p2[ i ] < lowerCorner[ i ] )
-      {
-      lowerCorner[ i ] = p2[ i ];  
-      }  
-    if ( p3[ i ] < lowerCorner[ i ] )
-      {
-      lowerCorner[ i ] = p3[ i ];  
-      }  
+    m_InterpolatedValues[ loadingNumber ] = 0.0;
+    m_NextRowAdditions[ loadingNumber ] = 0.0;
+    m_NextColumnAdditions[ loadingNumber ] = 0.0;
+    m_NextSliceAdditions[ loadingNumber ] = 0.0;
+    m_ReferenceValues[ loadingNumber ] = 0.0;
     }
-  //std::cout << "lowerCorner: " << lowerCorner << std::endl;  
 
-  // Compute the coordinates of the upper corner of the bounding box around the tetradron
-  PointType  upperCorner = p0;
+  // ============================================================================================
+  //
+  // Part I: Find the part of the image that the bounding box around the tetradron covers. Meshes
+  // often extend beyond the image, so many tetrahedra don't have any voxels in the image at all.
+  //
+  // ============================================================================================
+  IndexType  lastIndex;
   for ( int i = 0; i < 3; i++ )
     {
-    if ( p1[ i ] > upperCorner[ i ] )
+    const double  lowest = std::min( std::min( p0[ i ], p1[ i ] ), std::min( p2[ i ], p3[ i ] ) );
+    const double  highest = std::max( std::max( p0[ i ], p1[ i ] ), std::max( p2[ i ], p3[ i ] ) );
+    m_ReferenceIndex[ i ] = this->GetFirstIndexFrom( lowest, i );
+    lastIndex[ i ] = this->GetLastIndexUpTo( highest, i );
+    if ( lastIndex[ i ] < m_ReferenceIndex[ i ] )
       {
-      upperCorner[ i ] = p1[ i ];  
-      }  
-    if ( p2[ i ] > upperCorner[ i ] )
-      {
-      upperCorner[ i ] = p2[ i ];  
-      }  
-    if ( p3[ i ] > upperCorner[ i ] )
-      {
-      upperCorner[ i ] = p3[ i ];  
+      return;
       }
-    
     }
-  //std::cout << "upperCorner: " << upperCorner << std::endl;  
-    
-  // Compute the lower cornder index, while clipping to the buffered region
-  IndexType  lowerCornerIndex = ptr->GetBufferedRegion().GetIndex();
-  for ( int i = 0; i < 3; i++ )
-    {
-    if ( lowerCorner[ i ] > lowerCornerIndex[ i ] )
-      {
-      lowerCornerIndex[ i ] = itk::Math::Ceil< IndexValueType >( lowerCorner[ i ] );
-      }
-      
-    // Pathological case where tethradron is completely outside of image domain;
-    // let's make sure the size of our region is then 0
-    if ( lowerCornerIndex[ i ] > ptr->GetBufferedRegion().GetUpperIndex()[ i ] )
-      {
-      lowerCornerIndex[ i ] = ptr->GetBufferedRegion().GetUpperIndex()[ i ] + 1;
-      }  
-    }
-  //std::cout << "lowerCornerIndex: " << lowerCornerIndex << std::endl;
-  
 
-  // Compute the upper cornder index, while clipping to the buffered region
-  IndexType  upperCornerIndex = ptr->GetBufferedRegion().GetUpperIndex();
-  for ( int i = 0; i < 3; i++ )
-    {
-    if ( upperCorner[ i ] < upperCornerIndex[ i ] )
-      {
-      upperCornerIndex[ i ] = itk::Math::Floor< IndexValueType >( upperCorner[ i ] );
-      }
-      
-    // Pathological case where tethradron is completely outside of image domain;
-    // let's make sure the size of our region is then 0
-    if ( upperCornerIndex[ i ] < ptr->GetBufferedRegion().GetIndex()[ i ] )
-      {
-      upperCornerIndex[ i ] = ptr->GetBufferedRegion().GetIndex()[ i ] - 1;
-      }  
-    }
-  //std::cout << "upperCornerIndex: " << upperCornerIndex << std::endl;
-  
 
   // ============================================================================================
   //
-  // Part II: Set up the base class image iterator stuff.
+  // Part II: Set up the interpolation of the baricentric coordinates
   //
   // ============================================================================================
-  RegionType region;
-  region.SetIndex( lowerCornerIndex );
-  region.SetUpperIndex( upperCornerIndex );
-  //std::cout << "region: " << region << std::endl;
-  Superclass::operator=( Superclass( ptr, region ) ); // Workaround for non-existing this->SetRegion( region )
-  
-  m_SliceBeginPosition = this->m_Position;
-  m_ColumnBeginPosition = this->m_Position;
-  
-  
-  // ============================================================================================
-  //
-  // Part III: Precompute some matrices that will allow us to map a 3x1 vector of Eucledian coordinates 
-  // ("y") into baricentric ones (pi0,pi1,pi2,pi3). Given vertex coordinates p0, p1, p2, and p3, this
-  // accomplished by doing
-  //
-  //   x = M * ( y - t );
-  //   pi1 = x(1);
-  //   pi2 = x(2);
-  //   pi3 = x(3);
-  //   pi0 = 1 - pi1 - pi2 - pi3;
-  //
-  // where 
-  //
-  //   M = inv( [ p1-p0 p2-p0 p3-p0 ] );
-  //
-  // and
-  //
-  //   t = p0;
-  //
-  // To see why this is the case, consider the opposite direction: a tetradron with vertices
-  // (0,0,0), (1,0,0), (0,1,0), and (0,0,1) will be mapped onto one with vertices p0, p1, p2, and p3
-  // by doing
-  //
-  //  y =  [ p1-p0 p2-p0 p3-p0 ] * x + p0;  
-  //
-  // ============================================================================================
-  
-  // t = p0
+
+  // To figure out what the a's are for the four baricentric coordinates,
+  // do the math (see class documentation)
   const double  t1 = p0[ 0 ];
   const double  t2 = p0[ 1 ];
   const double  t3 = p0[ 2 ];
-  
-  // M = inv( [ p1-p0 p2-p0 p3-p0 ] )
-  // where the inversion of a 3x3 matrix is given by:
-  //
-  // (cf.  https://en.wikipedia.org/wiki/Invertible_matrix#Inversion_of_3.C3.973_matrices)
+
   const double  a = p1[0] - p0[0];
   const double  b = p2[0] - p0[0];
   const double  c = p3[0] - p0[0];
@@ -185,7 +91,8 @@ TetrahedronInteriorConstIterator< TPixel >
   const double  g = p1[2] - p0[2];
   const double  h = p2[2] - p0[2];
   const double  i = p3[2] - p0[2];
-  
+
+  // M = inv( [ a b c; d e f; g h i ] )
   const double  A = ( e * i - f * h );
   const double  D = -( b * i - c * h );
   const double  G = ( b * f - c * e );
@@ -195,8 +102,13 @@ TetrahedronInteriorConstIterator< TPixel >
   const double  C = ( d * h - e * g );
   const double  F = - (a * h - b * g );
   const double  I = ( a * e - b * d );
-  
+
   const double  determinant = a * A + b * B + c * C;
+  if ( determinant == 0 )
+    {
+    return;
+    }
+
   // M = 1/determinant * [ A D G; B E H; C F I ]
   const double  m11 = A / determinant;
   const double  m21 = B / determinant;
@@ -207,77 +119,55 @@ TetrahedronInteriorConstIterator< TPixel >
   const double  m13 = G / determinant;
   const double  m23 = H / determinant;
   const double  m33 = I / determinant;
-  
-  
-  // ============================================================================================
-  //
-  // Part IV: Precompute the baricentric coordinates of the first voxel of the first column in 
-  // the first slice (i.e, the one we're currently pointing to)
-  //
-  // ============================================================================================
-  const double  YminT1 = this->GetIndex()[ 0 ] - t1;
-  const double  YminT2 = this->GetIndex()[ 1 ] - t2;
-  const double  YminT3 = this->GetIndex()[ 2 ] - t3;
-  
-  // 
+
+  // Baricentric coordinates in the reference voxel
+  const double  YminT1 = m_ReferenceIndex[ 0 ] - t1;
+  const double  YminT2 = m_ReferenceIndex[ 1 ] - t2;
+  const double  YminT3 = m_ReferenceIndex[ 2 ] - t3;
+
   const double  pi1 = m11 * YminT1 + m12 * YminT2 + m13 * YminT3;
   const double  pi2 = m21 * YminT1 + m22 * YminT2 + m23 * YminT3;
   const double  pi3 = m31 * YminT1 + m32 * YminT2 + m33 * YminT3;
   const double  pi0 = 1.0 - pi1 - pi2 - pi3;
 
-  //
-  m_InterpolatedValues[ 0 ] = pi0;
-  m_InterpolatedValues[ 1 ] = pi1;
-  m_InterpolatedValues[ 2 ] = pi2;
-  m_InterpolatedValues[ 3 ] = pi3;
- 
-#ifdef USING_STATIC_ARRAY
-  m_NumberOfLoadings = 4;
-#endif
+  m_ReferenceValues[ 0 ] = pi0;
+  m_ReferenceValues[ 1 ] = pi1;
+  m_ReferenceValues[ 2 ] = pi2;
+  m_ReferenceValues[ 3 ] = pi3;
 
-  //
-  for ( int loadingNumber = 0; loadingNumber < 4; loadingNumber++ ) 
-    {
-    m_ColumnBeginInterpolatedValues[ loadingNumber ] = m_InterpolatedValues[ loadingNumber ];
-    m_SliceBeginInterpolatedValues[ loadingNumber ] = m_InterpolatedValues[ loadingNumber ];
-    }
-    
-  //
-  // m_NextRowAdditions, m_NextColumnAdditions, m_NextSliceAdditions are constants.
-  // they are used to increment m_InterpolatedValues
-  // [ -1 -1 -1; 1 0 0; 0 1 0; 0 0 1 ] * M * [1 0 0]' 
   m_NextRowAdditions[ 0 ] = -( m11 + m21 + m31 );
   m_NextRowAdditions[ 1 ] = m11;
   m_NextRowAdditions[ 2 ] = m21;
   m_NextRowAdditions[ 3 ] = m31;
 
-  //
-  // [ -1 -1 -1; 1 0 0; 0 1 0; 0 0 1 ] * M * [0 1 0]'
   m_NextColumnAdditions[ 0 ] = -( m12 + m22 + m32 );
   m_NextColumnAdditions[ 1 ] = m12;
   m_NextColumnAdditions[ 2 ] = m22;
   m_NextColumnAdditions[ 3 ] = m32;
 
-  //
-  // [ -1 -1 -1; 1 0 0; 0 1 0; 0 0 1 ] * M * [0 0 1]'
   m_NextSliceAdditions[ 0 ] = -( m13 + m23 + m33 );
   m_NextSliceAdditions[ 1 ] = m13;
   m_NextSliceAdditions[ 2 ] = m23;
   m_NextSliceAdditions[ 3 ] = m33;
-  
-  
+
+
   // ============================================================================================
   //
-  // Part V: Advance to the first voxel that is actually inside the tetradron
+  // Part III: Go to the first voxel inside the tetrahedron
   //
   // ============================================================================================
-  while ( this->IsOutsideTetrahdron() && !this->IsAtEnd() )
-    {
-    this->MoveOnePixel();
-    }
- 
-  
+  this->ComputeFaces( p0, p1, p2, p3 );
+
+  m_IsAtEnd = false;
+  m_LastSlice = lastIndex[ 2 ];
+  m_LastScanlineOfSlice = m_BufferBegin[ 1 ] - 1;
+  m_Index[ 0 ] = m_BufferBegin[ 0 ];
+  m_Index[ 1 ] = m_BufferBegin[ 1 ];
+  m_Index[ 2 ] = m_ReferenceIndex[ 2 ] - 1;
+  this->GoToNextScanline();
+
 }
+
 
 
 //
@@ -288,200 +178,243 @@ void
 TetrahedronInteriorConstIterator< TPixel >
 ::AddExtraLoading( const double& alpha0, const double& alpha1, const double& alpha2, const double& alpha3 )
 {
-  
-#ifndef USING_STATIC_ARRAY
-  //
-  m_InterpolatedValues.push_back( alpha0 * m_InterpolatedValues[ 0 ] + 
-                                  alpha1 * m_InterpolatedValues[ 1 ] + 
-                                  alpha2 * m_InterpolatedValues[ 2 ] +
-                                  alpha3 * m_InterpolatedValues[ 3 ] );
-  m_ColumnBeginInterpolatedValues.push_back( alpha0 * m_ColumnBeginInterpolatedValues[ 0 ] + 
-                                             alpha1 * m_ColumnBeginInterpolatedValues[ 1 ] + 
-                                             alpha2 * m_ColumnBeginInterpolatedValues[ 2 ] +
-                                             alpha3 * m_ColumnBeginInterpolatedValues[ 3 ] );
-  m_SliceBeginInterpolatedValues.push_back( alpha0 * m_SliceBeginInterpolatedValues[ 0 ] + 
-                                            alpha1 * m_SliceBeginInterpolatedValues[ 1 ] + 
-                                            alpha2 * m_SliceBeginInterpolatedValues[ 2 ] +
-                                            alpha3 * m_SliceBeginInterpolatedValues[ 3 ] );
 
-  m_NextRowAdditions.push_back( alpha0 * m_NextRowAdditions[ 0 ] + 
-                                alpha1 * m_NextRowAdditions[ 1 ] + 
-                                alpha2 * m_NextRowAdditions[ 2 ] +
-                                alpha3 * m_NextRowAdditions[ 3 ] ); 
-  m_NextColumnAdditions.push_back( alpha0 * m_NextColumnAdditions[ 0 ] + 
-                                   alpha1 * m_NextColumnAdditions[ 1 ] + 
-                                   alpha2 * m_NextColumnAdditions[ 2 ] +
-                                   alpha3 * m_NextColumnAdditions[ 3 ] ); 
-  m_NextSliceAdditions.push_back( alpha0 * m_NextSliceAdditions[ 0 ] + 
-                                  alpha1 * m_NextSliceAdditions[ 1 ] + 
-                                  alpha2 * m_NextSliceAdditions[ 2 ] +
-                                  alpha3 * m_NextSliceAdditions[ 3 ] );
-#else
-  //
-  m_InterpolatedValues[m_NumberOfLoadings] = alpha0 * m_InterpolatedValues[ 0 ] + 
-                                             alpha1 * m_InterpolatedValues[ 1 ] + 
-                                             alpha2 * m_InterpolatedValues[ 2 ] +
-                                             alpha3 * m_InterpolatedValues[ 3 ];
-  m_ColumnBeginInterpolatedValues[m_NumberOfLoadings] = alpha0 * m_ColumnBeginInterpolatedValues[ 0 ] + 
-                                                        alpha1 * m_ColumnBeginInterpolatedValues[ 1 ] + 
-                                                        alpha2 * m_ColumnBeginInterpolatedValues[ 2 ] +
-                                                        alpha3 * m_ColumnBeginInterpolatedValues[ 3 ];
-  m_SliceBeginInterpolatedValues[m_NumberOfLoadings] = alpha0 * m_SliceBeginInterpolatedValues[ 0 ] + 
-                                                       alpha1 * m_SliceBeginInterpolatedValues[ 1 ] + 
-                                                       alpha2 * m_SliceBeginInterpolatedValues[ 2 ] +
-                                                       alpha3 * m_SliceBeginInterpolatedValues[ 3 ];
-
-  m_NextRowAdditions[m_NumberOfLoadings] = alpha0 * m_NextRowAdditions[ 0 ] + 
-                                           alpha1 * m_NextRowAdditions[ 1 ] + 
-                                           alpha2 * m_NextRowAdditions[ 2 ] +
-                                           alpha3 * m_NextRowAdditions[ 3 ]; 
-  m_NextColumnAdditions[m_NumberOfLoadings] = alpha0 * m_NextColumnAdditions[ 0 ] + 
-                                              alpha1 * m_NextColumnAdditions[ 1 ] + 
-                                              alpha2 * m_NextColumnAdditions[ 2 ] +
-                                              alpha3 * m_NextColumnAdditions[ 3 ]; 
-  m_NextSliceAdditions[m_NumberOfLoadings] = alpha0 * m_NextSliceAdditions[ 0 ] + 
-                                             alpha1 * m_NextSliceAdditions[ 1 ] + 
-                                             alpha2 * m_NextSliceAdditions[ 2 ] +
-                                             alpha3 * m_NextSliceAdditions[ 3 ];
+  const int  loadingNumber = m_NumberOfLoadings;
   m_NumberOfLoadings++;
+#ifndef USING_STATIC_ARRAY
+  m_InterpolatedValues.resize( m_NumberOfLoadings );
+  m_NextRowAdditions.resize( m_NumberOfLoadings );
+  m_NextColumnAdditions.resize( m_NumberOfLoadings );
+  m_NextSliceAdditions.resize( m_NumberOfLoadings );
+  m_ReferenceValues.resize( m_NumberOfLoadings );
 #endif
-  
- 
-}  
+
+  m_InterpolatedValues[ loadingNumber ] = alpha0 * m_InterpolatedValues[ 0 ] +
+                                          alpha1 * m_InterpolatedValues[ 1 ] +
+                                          alpha2 * m_InterpolatedValues[ 2 ] +
+                                          alpha3 * m_InterpolatedValues[ 3 ];
+
+  m_ReferenceValues[ loadingNumber ] = alpha0 * m_ReferenceValues[ 0 ] +
+                                       alpha1 * m_ReferenceValues[ 1 ] +
+                                       alpha2 * m_ReferenceValues[ 2 ] +
+                                       alpha3 * m_ReferenceValues[ 3 ];
+
+  m_NextRowAdditions[ loadingNumber ] = alpha0 * m_NextRowAdditions[ 0 ] +
+                                        alpha1 * m_NextRowAdditions[ 1 ] +
+                                        alpha2 * m_NextRowAdditions[ 2 ] +
+                                        alpha3 * m_NextRowAdditions[ 3 ];
+
+  m_NextColumnAdditions[ loadingNumber ] = alpha0 * m_NextColumnAdditions[ 0 ] +
+                                           alpha1 * m_NextColumnAdditions[ 1 ] +
+                                           alpha2 * m_NextColumnAdditions[ 2 ] +
+                                           alpha3 * m_NextColumnAdditions[ 3 ];
+
+  m_NextSliceAdditions[ loadingNumber ] = alpha0 * m_NextSliceAdditions[ 0 ] +
+                                          alpha1 * m_NextSliceAdditions[ 1 ] +
+                                          alpha2 * m_NextSliceAdditions[ 2 ] +
+                                          alpha3 * m_NextSliceAdditions[ 3 ];
+
+}
+
+
 
 //
 //
 //
 template< typename TPixel >
-TetrahedronInteriorConstIterator< TPixel >&  
+TetrahedronInteriorConstIterator< TPixel >&
 TetrahedronInteriorConstIterator< TPixel >
 ::operator++()
 {
 
-  this->MoveOnePixel();
-  while ( this->IsOutsideTetrahdron() && !this->IsAtEnd() )
+  m_Index[ 0 ]++;
+  if ( m_Index[ 0 ] < m_ScanlineEnd )
     {
-    this->MoveOnePixel();
+    m_Position++;
+    for ( int loadingNumber = 0; loadingNumber < m_NumberOfLoadings; loadingNumber++ )
+      {
+      m_InterpolatedValues[ loadingNumber ] += m_NextRowAdditions[ loadingNumber ];
+      }
+    }
+  else
+    {
+    this->GoToNextScanline();
     }
 
   return *this;
 }
 
-   
-   
-   
+
+
 //
 //
 //
 template< typename TPixel >
 void
 TetrahedronInteriorConstIterator< TPixel >
-::MoveOnePixel()
+::ComputeFaces( const PointType& p0, const PointType& p1, const PointType& p2, const PointType& p3 )
 {
-  
-#ifdef GEMS_DEBUG_RASTERIZE_VOXEL_COUNT
-  m_totalVoxel++;
-#endif
 
-  // In principle, all we need to do is to do 
-  //
-  //   y = this->GetIndex()
-  //
-  // and then compute the baricentric coordinates using
-  // 
-  //   x = M * ( y - t )
-  //
-  // However, since our y's are nicely ordered on an image grid, we can save a lot of
-  // multiplications by noticing that
-  // 
-  //  M * ( ( y + delta ) - t ) = M * ( y - t ) + M * delta
-  //
-  // where delta is typically (1,0,0) (so that M * delta is just the first column of M),
-  // although sometimes (when we're at the end of our span) it will be (0,1,0) (second column of M),
-  // and even more less frequently (0,0,1) (third column of M)
+  // Both tetrahedra sharing a face must end up computing with the vertices of that face in the
+  // same order (see class documentation)
+  const PointType*  vertices[ 4 ] = { &p0, &p1, &p2, &p3 };
+  std::sort( vertices, vertices + 4,
+             []( const PointType* p, const PointType* q )
+               {
+               return std::lexicographical_compare( p->Begin(), p->End(), q->Begin(), q->End() );
+               } );
 
-#ifndef USING_STATIC_ARRAY
-  const int  numberOfLoadings = m_InterpolatedValues.size();
-#else
-  const int  numberOfLoadings = m_NumberOfLoadings;
-#endif
-  if ( this->m_PositionIndex[ 0 ] < ( this->m_EndIndex[ 0 ] - 1 ) )
+  // Each face lies opposite of the vertex with the same number
+  const int  verticesOfFaces[ 4 ][ 3 ] = { { 1, 2, 3 }, { 0, 2, 3 }, { 0, 1, 3 }, { 0, 1, 2 } };
+  for ( int faceNumber = 0; faceNumber < 4; faceNumber++ )
     {
-    // We can simply walk to the next row
-    
-    // Update the index
-    this->m_PositionIndex[ 0 ]++;  
-      
-    // Update the data pointer
-    this->m_Position++;  
- 
-    //  Update the baricentric coordinates
-    // for ( int loadingNumber = 0; loadingNumber < numberOfLoadings; loadingNumber++ )
-    //   {
-    //   m_InterpolatedValues[ loadingNumber ] += m_NextRowAdditions[ loadingNumber ];
-    //   }
-    for ( int loadingNumber = 0; loadingNumber < numberOfLoadings; loadingNumber++ )
+    const PointType&  p = *( vertices[ verticesOfFaces[ faceNumber ][ 0 ] ] );
+    const PointType&  q = *( vertices[ verticesOfFaces[ faceNumber ][ 1 ] ] );
+    const PointType&  r = *( vertices[ verticesOfFaces[ faceNumber ][ 2 ] ] );
+    const double  u[ 3 ] = { q[ 0 ] - p[ 0 ], q[ 1 ] - p[ 1 ], q[ 2 ] - p[ 2 ] };
+    const double  v[ 3 ] = { r[ 0 ] - p[ 0 ], r[ 1 ] - p[ 1 ], r[ 2 ] - p[ 2 ] };
+    double*  normal = m_FaceNormals[ faceNumber ];
+    normal[ 0 ] = u[ 1 ] * v[ 2 ] - u[ 2 ] * v[ 1 ];
+    normal[ 1 ] = u[ 2 ] * v[ 0 ] - u[ 0 ] * v[ 2 ];
+    normal[ 2 ] = u[ 0 ] * v[ 1 ] - u[ 1 ] * v[ 0 ];
+    for ( int i = 0; i < 3; i++ )
       {
-      m_InterpolatedValues[ loadingNumber ] += m_NextRowAdditions[ loadingNumber ];  
-      }  
-  
-    }  
-  else if ( this->m_PositionIndex[ 1 ] < ( this->m_EndIndex[ 1 ] - 1 ) )
-    {
-    // We've reached the last row of our column. and we can simply go to 
-    // the next column
-  
-    // Update the index
-    this->m_PositionIndex[ 0 ] = this->m_BeginIndex[ 0 ];
-    this->m_PositionIndex[ 1 ]++;  
-      
-    // Update the data pointer
-    m_ColumnBeginPosition += this->m_OffsetTable[ 1 ];
-    this->m_Position  =  m_ColumnBeginPosition;  
- 
-    //  Update the baricentric coordinates
-    for ( int loadingNumber = 0; loadingNumber < numberOfLoadings; loadingNumber++ )
-      {
-      // m_ColumnBeginInterpolatedValues is the new base 
-      m_ColumnBeginInterpolatedValues[ loadingNumber ] += m_NextColumnAdditions[ loadingNumber ];  
-      m_InterpolatedValues[ loadingNumber ] = m_ColumnBeginInterpolatedValues[ loadingNumber ];
-      }  
-
-    
-    }
-  else if ( this->m_PositionIndex[ 2 ] < ( this->m_EndIndex[ 2 ] - 1 ) )
-    {
-    // We've reached the last row of the last column of our slice, but 
-    // we can simply go to the next slice
-      
-    // Update the index
-    this->m_PositionIndex[ 0 ] = this->m_BeginIndex[ 0 ];
-    this->m_PositionIndex[ 1 ] = this->m_BeginIndex[ 1 ];
-    this->m_PositionIndex[ 2 ]++;  
-      
-    // Update the data pointer
-    m_SliceBeginPosition += this->m_OffsetTable[ 2 ];
-    m_ColumnBeginPosition = m_SliceBeginPosition;  
-    this->m_Position = m_SliceBeginPosition;  
- 
-    //  Update the baricentric coordinates
-    for ( int loadingNumber = 0; loadingNumber < numberOfLoadings; loadingNumber++ )
-      {
-      // m_SliceBeginInterpolatedValues is the new base 
-      // update m_ColumnBeginInterpolatedValues for next column calculation
-      m_SliceBeginInterpolatedValues[ loadingNumber ] += m_NextSliceAdditions[ loadingNumber ];
-      m_ColumnBeginInterpolatedValues[ loadingNumber ] = m_SliceBeginInterpolatedValues[ loadingNumber ];  
-      m_InterpolatedValues[ loadingNumber ] = m_SliceBeginInterpolatedValues[ loadingNumber ];
+      m_FacePoints[ faceNumber ][ i ] = p[ i ];
       }
-      
     }
-  else  
+
+  // How far a vertex lies from the plane of its opposite face is the same number for all four
+  // vertices, except that the sign alternates because of the vertex order of the faces
+  const PointType&  vertex1 = *( vertices[ 1 ] );
+  const double  distanceOfVertex1 = m_FaceNormals[ 1 ][ 0 ] * ( vertex1[ 0 ] - m_FacePoints[ 1 ][ 0 ] ) + 
+                                    m_FaceNormals[ 1 ][ 1 ] * ( vertex1[ 1 ] - m_FacePoints[ 1 ][ 1 ] ) + 
+                                    m_FaceNormals[ 1 ][ 2 ] * ( vertex1[ 2 ] - m_FacePoints[ 1 ][ 2 ] );
+  const double  infinity = std::numeric_limits< double >::infinity();
+  m_HasFaceParallelToScanlines = false;
+  for ( int faceNumber = 0; faceNumber < 4; faceNumber++ )
     {
-    this->m_Remaining = false;
-    }  
-    
+    const bool  hasSameSignAsVertex1 = ( faceNumber % 2 );
+    m_FaceHasInsideOnPositiveSide[ faceNumber ] = ( hasSameSignAsVertex1 == ( distanceOfVertex1 > 0 ) );
+
+    const double  normalX = m_FaceNormals[ faceNumber ][ 0 ];
+    if ( normalX == 0 )
+      {
+      m_HasFaceParallelToScanlines = true;
+      m_FaceInverseNormalsX[ faceNumber ] = 0.0;
+      m_FaceLowerBounds[ faceNumber ] = -infinity;
+      m_FaceUpperBounds[ faceNumber ] = infinity;
+      }
+    else
+      {
+      const bool  hasInsideOnHighSide = ( m_FaceHasInsideOnPositiveSide[ faceNumber ] == ( normalX > 0 ) );
+      m_FaceInverseNormalsX[ faceNumber ] = 1.0 / normalX;
+      m_FaceLowerBounds[ faceNumber ] = hasInsideOnHighSide ? 0.0 : -infinity;
+      m_FaceUpperBounds[ faceNumber ] = hasInsideOnHighSide ? infinity : 0.0;
+      }
+    }
+
+  const int  verticesOfEdges[ 6 ][ 2 ] = { { 0, 1 }, { 0, 2 }, { 0, 3 }, { 1, 2 }, { 1, 3 }, { 2, 3 } };
+  for ( int edgeNumber = 0; edgeNumber < 6; edgeNumber++ )
+    {
+    const PointType&  p = *( vertices[ verticesOfEdges[ edgeNumber ][ 0 ] ] );
+    const PointType&  q = *( vertices[ verticesOfEdges[ edgeNumber ][ 1 ] ] );
+    m_EdgeYs[ edgeNumber ] = p[ 1 ];
+    m_EdgeZs[ edgeNumber ] = p[ 2 ];
+    m_EdgeSlopes[ edgeNumber ] = ( q[ 2 ] != p[ 2 ] ) ? ( q[ 1 ] - p[ 1 ] ) / ( q[ 2 ] - p[ 2 ] ) : 0.0;
+    m_EdgeLowerZs[ edgeNumber ] = std::min( p[ 2 ], q[ 2 ] );
+    m_EdgeUpperZs[ edgeNumber ] = std::max( p[ 2 ], q[ 2 ] );
+    }
+
 }
 
+
+
+//
+//
+//
+template< typename TPixel >
+void
+TetrahedronInteriorConstIterator< TPixel >
+::GoToNextScanline()
+{
+
+  m_Index[ 1 ]++;
+  while ( true )
+    {
+    while ( m_Index[ 1 ] > m_LastScanlineOfSlice )
+      {
+      if ( m_Index[ 2 ] >= m_LastSlice )
+        {
+        m_IsAtEnd = true;
+        return;
+        }
+      m_Index[ 2 ]++;
+      this->FindScanlinesOfSlice();
+      }
+
+    if ( this->FindVoxelsOfScanline() )
+      {
+      break;
+      }
+    m_Index[ 1 ]++;
+    }
+
+  m_Position = m_Buffer + ( m_Index[ 0 ] - m_BufferBegin[ 0 ] )
+                        + ( m_Index[ 1 ] - m_BufferBegin[ 1 ] ) * m_OffsetTable[ 1 ]
+                        + ( m_Index[ 2 ] - m_BufferBegin[ 2 ] ) * m_OffsetTable[ 2 ];
+
+  // Interpolating from the same reference voxel for every scanline keeps rounding errors from
+  // accumulating across the tetrahedron
+  const double  numberOfRows = m_Index[ 0 ] - m_ReferenceIndex[ 0 ];
+  const double  numberOfColumns = m_Index[ 1 ] - m_ReferenceIndex[ 1 ];
+  const double  numberOfSlices = m_Index[ 2 ] - m_ReferenceIndex[ 2 ];
+  for ( int loadingNumber = 0; loadingNumber < m_NumberOfLoadings; loadingNumber++ )
+    {
+    m_InterpolatedValues[ loadingNumber ] = m_ReferenceValues[ loadingNumber ] +
+                                            numberOfRows * m_NextRowAdditions[ loadingNumber ] +
+                                            numberOfColumns * m_NextColumnAdditions[ loadingNumber ] +
+                                            numberOfSlices * m_NextSliceAdditions[ loadingNumber ];
+    }
+
+}
+
+
+
+//
+//
+//
+template< typename TPixel >
+void
+TetrahedronInteriorConstIterator< TPixel >
+::FindScanlinesOfSlice()
+{
+
+  const double  z = m_Index[ 2 ];
+  for ( int faceNumber = 0; faceNumber < 4; faceNumber++ )
+    {
+    m_FaceDistancesOfSlice[ faceNumber ] = m_FaceNormals[ faceNumber ][ 2 ] * ( z - m_FacePoints[ faceNumber ][ 2 ] );
+    }
+
+  // The slice cuts a polygon out of the tetrahedron, with corners where it crosses the edges
+  double  lowestY = std::numeric_limits< double >::infinity();
+  double  highestY = -std::numeric_limits< double >::infinity();
+  for ( int edgeNumber = 0; edgeNumber < 6; edgeNumber++ )
+    {
+    if ( ( z >= m_EdgeLowerZs[ edgeNumber ] ) && ( z <= m_EdgeUpperZs[ edgeNumber ] ) )
+      {
+      const double  y = m_EdgeYs[ edgeNumber ] + ( z - m_EdgeZs[ edgeNumber ] ) * m_EdgeSlopes[ edgeNumber ];
+      lowestY = std::min( lowestY, y );
+      highestY = std::max( highestY, y );
+      }
+    }
+
+  // Only the test on the voxels of a scanline is one that neighboring tetrahedra agree on exactly,
+  // so leave the decision about scanlines that are close to the polygon to that test
+  const double  margin = 1e-6;
+  m_Index[ 1 ] = this->GetFirstIndexFrom( lowestY - margin, 1 );
+  m_LastScanlineOfSlice = this->GetLastIndexUpTo( highestY + margin, 1 );
+
+}
 
 
 
@@ -491,98 +424,103 @@ TetrahedronInteriorConstIterator< TPixel >
 template< typename TPixel >
 bool
 TetrahedronInteriorConstIterator< TPixel >
-::IsOutsideTetrahdron() const
+::FindVoxelsOfScanline()
 {
-  
-  // In general, a pixel falls outside the tetradron if one of its baricentric
-  // coordinates turns negative. However this still leaves the hairy issue of
-  // what to do with those special snowflake cases where one or more of the 
-  // coordinates is *exactly* zero (meaning it lies on the face of one of the
-  // four triangles composing the tetradron): these cases should only belong
-  // to a single tetradron, as otherwise they will be visited by all tetradra
-  // sharing the same face, which means they'll be counted multiple times when
-  // evaluating e.g., a cost function that is the sum over all voxels
-  //
-  // Similar to the "top-left rule" for rasterizing triangles, we can come up
-  // with similar rules for tetrahedra. The philosophy is that if a baricentric
-  // coordinate is exactly zero, we (virtually) shift the voxel a tiny fraction
-  // to the right; if this changes the baricentric coordinate to become positive,
-  // the voxel will be considered inside. This will happen if the corresponding
-  // element in the first column of the M matrix is positive. Of course it is 
-  // possible that this elememt is exactly zero; if this is the case (meaning 
-  // that we're lying on a face that is parellell with the x-axis), we can test
-  // for the second direction (second column of M) -- virtually pushing the point,
-  // "up"; and if also that element is zero (which means the face is perpendicular
-  // to the z-axis) we look at the element in the third column of M (virtually
-  // pushing the point along the z-axis by a tiny fraction)
-  //
-  // For a nice drawing of the "top-left rule" for triangles, see
-  //   https://msdn.microsoft.com/en-us/library/windows/desktop/cc627092%28v=vs.85%29.aspx#Triangle
-  // For a thorough exaplanation of the art of rasterizing triangles, see
-  //   https://fgiesen.wordpress.com/2013/02/08/triangle-rasterization-in-practice/
-  
-  //const double&  pi0 = this->GetPi0();
-  //const double&  pi1 = this->GetPi1();
-  //const double&  pi2 = this->GetPi2();
-  //const double&  pi3 = this->GetPi3();
-  
-  // Obvious culling first
-  //if ( ( pi0 < 0 ) || ( pi1 < 0 ) || ( pi2 < 0 ) || ( pi3 < 0 ) )
-  if ( ( m_InterpolatedValues[ 0 ] < 0 ) || ( m_InterpolatedValues[ 1 ] < 0 ) || ( m_InterpolatedValues[ 2 ] < 0 ) || ( m_InterpolatedValues[ 3 ] < 0 ) )
-    {
-    //std::cout << "pix < 0 kill" << std::endl;
-    return true;
-    }
-  
-  for ( int vertexNumber = 0; vertexNumber < 4; vertexNumber++ )
-    {
-    if ( m_InterpolatedValues[ vertexNumber ] == 0 )
-      {
-      if ( this->CheckBorderCase( m_NextRowAdditions[ vertexNumber ], 
-                                  m_NextColumnAdditions[ vertexNumber ], 
-                                  m_NextSliceAdditions[ vertexNumber ] ) )
-        {
-        return true;
-        }
-      }  
-    }  
 
-  // If we survived all these tests, we're inside
-  return false;
-    
+  const double  y = m_Index[ 1 ];
+  double  distances[ 4 ];
+  double  lowest = m_BufferBegin[ 0 ];
+  double  highest = m_BufferEnd[ 0 ];
+  for ( int faceNumber = 0; faceNumber < 4; faceNumber++ )
+    {
+    distances[ faceNumber ] = m_FaceNormals[ faceNumber ][ 1 ] * ( y - m_FacePoints[ faceNumber ][ 1 ] ) + 
+                              m_FaceDistancesOfSlice[ faceNumber ];
+    const double  crossing = m_FacePoints[ faceNumber ][ 0 ] - distances[ faceNumber ] * m_FaceInverseNormalsX[ faceNumber ];
+    lowest = std::max( lowest, crossing + m_FaceLowerBounds[ faceNumber ] );
+    highest = std::min( highest, crossing + m_FaceUpperBounds[ faceNumber ] );
+    }
+
+  // A voxel lying exactly on a face belongs to the tetrahedron with higher x coordinates
+  const double  begin = std::ceil( lowest );
+  const double  end = std::ceil( highest );
+  if ( !( begin < end ) )
+    {
+    return false;
+    }
+
+  if ( m_HasFaceParallelToScanlines )
+    {
+    for ( int faceNumber = 0; faceNumber < 4; faceNumber++ )
+      {
+      const double*  normal = m_FaceNormals[ faceNumber ];
+      if ( normal[ 0 ] != 0 )
+        {
+        continue;
+        }
+
+      // A scanline lying exactly in a face belongs to the tetrahedron the normal points to
+      double  side = distances[ faceNumber ];
+      if ( side == 0 )
+        {
+        side = ( normal[ 1 ] != 0 ) ? normal[ 1 ] : normal[ 2 ];
+        }
+      if ( ( side > 0 ) != m_FaceHasInsideOnPositiveSide[ faceNumber ] )
+        {
+        return false;
+        }
+      }
+    }
+
+  m_Index[ 0 ] = static_cast< IndexValueType >( begin );
+  m_ScanlineEnd = static_cast< IndexValueType >( end );
+  return true;
+
 }
+
 
 
 //
 //
 //
 template< typename TPixel >
-bool
+typename TetrahedronInteriorConstIterator< TPixel >::IndexValueType
 TetrahedronInteriorConstIterator< TPixel >
-::CheckBorderCase( double a, double b, double c )
-{ 
-  if ( a < 0 )
+::GetFirstIndexFrom( double position, int axis ) const
+{
+
+  if ( !( position > m_BufferBegin[ axis ] ) )
     {
-    return true;  
+    return m_BufferBegin[ axis ];
     }
-    
-  if ( a == 0 )
+  if ( position > m_BufferEnd[ axis ] )
     {
-    if ( b < 0 )
-      {
-      return true;  
-      }
-    if ( b == 0 )
-      {
-      if ( c < 0 )
-        {
-        return true;  
-        }
-      }
+    return m_BufferEnd[ axis ];
     }
-    
- return false; 
-  
+  return static_cast< IndexValueType >( std::ceil( position ) );
+
+}
+
+
+
+//
+//
+//
+template< typename TPixel >
+typename TetrahedronInteriorConstIterator< TPixel >::IndexValueType
+TetrahedronInteriorConstIterator< TPixel >
+::GetLastIndexUpTo( double position, int axis ) const
+{
+
+  if ( !( position < m_BufferEnd[ axis ] - 1 ) )
+    {
+    return m_BufferEnd[ axis ] - 1;
+    }
+  if ( position < m_BufferBegin[ axis ] - 1 )
+    {
+    return m_BufferBegin[ axis ] - 1;
+    }
+  return static_cast< IndexValueType >( std::floor( position ) );
+
 }
 
 
