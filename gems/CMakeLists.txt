@@ -40,7 +40,7 @@ if(NOT WIN32)
 endif()
 
 # to set additional debug cxxflags:
-#   export GEMS_DEBUG_CXXFLAG="-DGEMS_DEBUG_RASTERIZE_VOXEL_COUNT"
+#   export GEMS_DEBUG_CXXFLAG="<flags>"
 #   touch CMakeLists.txt to trigger re-configuration
 if(DEFINED ENV{GEMS_DEBUG_CXXFLAG})
   message(WARNING "additional gems debug cxxflags: $ENV{GEMS_DEBUG_CXXFLAG}")
