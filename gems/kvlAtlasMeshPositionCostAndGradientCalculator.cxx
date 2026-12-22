@@ -441,10 +441,14 @@ AtlasMeshPositionCostAndGradientCalculator
   
   ThreadAccumDataType&  priorPlusDataCost = m_ThreadSpecificMinLogLikelihoodTimesPriors[ threadNumber ];
 
-  AtlasPositionGradientThreadAccumType&  gradientInVertex0 = m_ThreadSpecificPositionGradients[ threadNumber ]->ElementAt( id0 );
-  AtlasPositionGradientThreadAccumType&  gradientInVertex1 = m_ThreadSpecificPositionGradients[ threadNumber ]->ElementAt( id1 );
-  AtlasPositionGradientThreadAccumType&  gradientInVertex2 = m_ThreadSpecificPositionGradients[ threadNumber ]->ElementAt( id2 );
-  AtlasPositionGradientThreadAccumType&  gradientInVertex3 = m_ThreadSpecificPositionGradients[ threadNumber ]->ElementAt( id3 );
+  // ElementAt() of a non-const container marks it as modified, which has all threads writing
+  // to the same global time stamp
+  AtlasPositionGradientThreadAccumContainerType::STLContainerType&  positionGradients = 
+                                      m_ThreadSpecificPositionGradients[ threadNumber ]->CastToSTLContainer();
+  AtlasPositionGradientThreadAccumType&  gradientInVertex0 = positionGradients[ id0 ];
+  AtlasPositionGradientThreadAccumType&  gradientInVertex1 = positionGradients[ id1 ];
+  AtlasPositionGradientThreadAccumType&  gradientInVertex2 = positionGradients[ id2 ];
+  AtlasPositionGradientThreadAccumType&  gradientInVertex3 = positionGradients[ id3 ];
 
   
 #endif  
