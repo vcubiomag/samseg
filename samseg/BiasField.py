@@ -166,11 +166,11 @@ class BiasField:
                 contrast2Indices = np.arange(0, numberOf3DBasisFunctions) + \
                                    contrastNumber2 * numberOf3DBasisFunctions
 
-                classSpecificWeights = gaussianPosteriors * precisions[:, contrastNumber1, contrastNumber2]
-                weights = np.sum(classSpecificWeights, 1)
+                classSpecificPrecisions = precisions[:, contrastNumber1, contrastNumber2]
+                weights = gaussianPosteriors @ classSpecificPrecisions
 
                 # Build up stuff needed for rhs
-                predicted = np.sum(classSpecificWeights * means[:, contrastNumber2], 1) / (weights + eps)
+                predicted = gaussianPosteriors @ (classSpecificPrecisions * means[:, contrastNumber2]) / (weights + eps)
                 residue = imageBuffers[mask, contrastNumber2] - predicted
                 tmp += weights * residue
 
