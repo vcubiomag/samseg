@@ -138,7 +138,7 @@ class GMM:
                 gaussianPosteriors[:, gaussianNumber] = gaussianLikelihoods**dataWeight \
                                         * ( self.mixtureWeights[gaussianNumber] * classPrior )**priorWeight
         normalizer = np.sum(gaussianPosteriors, axis=1) + eps
-        gaussianPosteriors = gaussianPosteriors / np.expand_dims(normalizer, 1)
+        gaussianPosteriors /= np.expand_dims(normalizer, 1)
 
         minLogLikelihood = -np.sum(np.log(normalizer))
 
@@ -148,14 +148,10 @@ class GMM:
     def getLikelihoods(self, data, fractionsTable):
         #
         numberOfVoxels = data.shape[0]
-        numberOfStructures = fractionsTable.shape[1]
 
-        #
-        likelihoods = np.zeros((numberOfVoxels, numberOfStructures), dtype=np.float64)
+        # Compute likelihood for each class
+        classLikelihoods = np.zeros((numberOfVoxels, self.numberOfClasses), order='F')
         for classNumber in range(self.numberOfClasses):
-
-            # Compute likelihood for this class
-            classLikelihoods = np.zeros(numberOfVoxels)
             numberOfComponents = self.numberOfGaussiansPerClass[classNumber]
             for componentNumber in range(numberOfComponents):
                 gaussianNumber = sum(self.numberOfGaussiansPerClass[:classNumber]) + componentNumber
@@ -164,24 +160,19 @@ class GMM:
                 mixtureWeight = self.mixtureWeights[gaussianNumber]
 
                 gaussianLikelihoods = self.getGaussianLikelihoods(data, mean, variance)
-                classLikelihoods += gaussianLikelihoods * mixtureWeight
+                classLikelihoods[:, classNumber] += gaussianLikelihoods * mixtureWeight
 
-            # Add contribution to the actual structures
-            for structureNumber in range(numberOfStructures):
-                fraction = fractionsTable[classNumber, structureNumber]
-                if fraction < 1e-10:
-                    continue
-                likelihoods[:, structureNumber] += classLikelihoods * fraction
-
-        #
-        return likelihoods
+        # Add the contributions to the actual structures, ignoring negligible fractions
+        fractions = np.where(fractionsTable < 1e-10, 0, fractionsTable)
+        return classLikelihoods @ fractions
 
     def getPosteriors(self, data, priors, fractionsTable):
 
         # Weight likelihood against prior and normalize
-        posteriors = self.getLikelihoods(data, fractionsTable) * priors
+        posteriors = self.getLikelihoods(data, fractionsTable)
+        posteriors *= priors
         normalizer = np.sum(posteriors, axis=1) + eps
-        posteriors = posteriors / np.expand_dims(normalizer, 1)
+        posteriors /= np.expand_dims(normalizer, 1)
 
         return posteriors
 
