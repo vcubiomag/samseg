@@ -22,7 +22,7 @@ message(STATUS "Detected system architecture: " ${CMAKE_SYSTEM_PROCESSOR})
 # --------------------------------------------------
 set(pybind11_DIR $ENV{pybind11_DIR})
 if(NOT pybind11_DIR)
-  set(pydbind11_DIR "pybind11")
+  set(pybind11_DIR "pybind11")
 endif()
 
 # -------- itk --------
