@@ -285,16 +285,28 @@ GMMLikelihoodImageFilter< TInputImage >
     inputItContainer.push_back(iit);
     }
 
+  // For a single contrast everything about a Gaussian except the exponent is the same in every pixel
+  std::vector< double >  precisions( numberOfGaussians );
+  std::vector< double >  normalizers( numberOfGaussians );
+  if ( numberOfContrasts == 1 )
+    {
+    for ( int gaussianNumber = 0; gaussianNumber < numberOfGaussians; gaussianNumber++ )
+      {
+      precisions[ gaussianNumber ] = m_Precisions[ gaussianNumber ][1][0][0];
+      normalizers[ gaussianNumber ] = sqrt(  2 * itk::Math::pi / precisions[ gaussianNumber ] );
+      }
+    }
+
   // Now loop over all pixels
+  std::vector< bool >  isThere( numberOfContrasts );
+  vnl_vector< InputPixelType > aux_v( numberOfContrasts, 0.0 );
   while ( !oit.IsAtEnd() )
     {
     // Retrieve the input intensity. At the same time, detect the number and pattern of
     // zeroes (interpreted as missing intensities) in the various input channels
-    std::vector< bool >  isThere( numberOfContrasts );
     int nPresent=0;
     int index=0;
     int aux=1;
-    vnl_vector< InputPixelType > aux_v( numberOfContrasts, 0.0 );
     for ( int contrastNumber = 0; contrastNumber < numberOfContrasts; contrastNumber++ )
       {
       const InputPixelType p = inputItContainer[ contrastNumber ].Get();
@@ -319,8 +331,7 @@ GMMLikelihoodImageFilter< TInputImage >
     // some sentinel value, and move on to the next pixel
     if ( nPresent==0 )
       {
-      // Set output pixel and move on to the next pixel
-      //std::cout << "Nothing present: " << oit.Value().Size() << std::endl;
+      oit.Value().SetSize( 0 );
       ++oit;
       progress.CompletedPixel();
       continue;
@@ -328,8 +339,8 @@ GMMLikelihoodImageFilter< TInputImage >
 
       
     // Move on with what we actually have
-    OutputPixelType pix( numberOfClasses );
-    vnl_vector< InputPixelType >  intensity_v = aux_v.extract( nPresent ); 
+    OutputPixelType&  pix = oit.Value();
+    pix.SetSize( numberOfClasses );
     int  shift = 0;
     for ( int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
       {
@@ -342,19 +353,19 @@ GMMLikelihoodImageFilter< TInputImage >
         double  gauss = 0.0;
         if ( numberOfContrasts == 1 )
           {
-          gauss = exp( -0.5 * m_Precisions[ gaussianNumber ][1][0][0] * pow( intensity_v[ 0 ] - m_Means[ gaussianNumber ][0] , 2 )) / 
-                                      sqrt(  2 * itk::Math::pi / m_Precisions[ gaussianNumber ][1][0][0] );
+          const double  distance = aux_v[ 0 ] - m_Means[ gaussianNumber ][0];
+          gauss = exp( -0.5 * precisions[ gaussianNumber ] * distance * distance ) / normalizers[ gaussianNumber ];
           }
         else
           {
           
-          vnl_vector<double>  dataV(intensity_v.size());
+          vnl_vector<double>  dataV( nPresent );
           int c=0;
           for( int contrastNumber=0; contrastNumber < numberOfContrasts; contrastNumber++)
             {
             if( isThere[ contrastNumber ] )
               {
-              dataV[c]=intensity_v[c]-m_Means[ gaussianNumber ][ contrastNumber ];
+              dataV[c]=aux_v[c]-m_Means[ gaussianNumber ][ contrastNumber ];
               c++;
               }
             }
@@ -374,20 +385,8 @@ GMMLikelihoodImageFilter< TInputImage >
       pix[ classNumber ] = likelihood;
       shift += numberOfComponents;
 
-#if 0
-      {
-      const double d = likelihood;
-      uint64_t u;
-      memcpy(&u, &d, sizeof(d));
-      std::cout << std::hex << u << std::endl;
-      }
-#endif      
-      
       } // End loop over classes  
           
-    // Fill in the output pixel and move on
-    //std::cout << "pix: " << pix << std::endl;
-    oit.Value() = pix;
     ++oit;
     progress.CompletedPixel();
     } // End loop over all pixels
