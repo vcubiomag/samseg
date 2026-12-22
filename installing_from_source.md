@@ -28,15 +28,18 @@
 
 9. Run CMAKE:
 `cmake \                                                                                                                                                                                                                                                                                                                                                                        (samseg)
+        -C ../cmake/ITKInitialCache.cmake \
         -DBUILD_SHARED_LIBS=OFF \
         -DBUILD_TESTING=OFF \
         -DBUILD_EXAMPLES=OFF \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=../ITK-install \
         ../ITK`
+
+   The `-C` option builds only the ITK modules that samseg uses. Leave it out to build all of ITK.
         
 10. Install:
-`make install`
+`make -j 4 install`
 
 11. Build python wheel (or create and editable install using `develop` instead of `bdist_wheel`)
 `ITK_DIR=ITK-install python setup.py bdist_wheel`

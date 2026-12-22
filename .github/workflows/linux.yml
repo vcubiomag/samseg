@@ -59,13 +59,14 @@ jobs:
         mkdir ITK-build
         cd ITK-build
         cmake \
+            -C ../cmake/ITKInitialCache.cmake \
             -DBUILD_SHARED_LIBS=OFF \
             -DBUILD_TESTING=OFF \
             -DBUILD_EXAMPLES=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=../ITK-install \
             ../ITK
-        make install
+        make -j$(nproc) install
         cd ..
  
     - name: Build samseg and run tests

@@ -88,6 +88,7 @@ jobs:
         mkdir ITK-build-${PYTHON_VERSION_STR}-${_PYTHON_HOST_PLATFORM}
         cd ITK-build-${PYTHON_VERSION_STR}-${_PYTHON_HOST_PLATFORM}
         cmake \
+            -C ../cmake/ITKInitialCache.cmake \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DITK_USE_SYSTEM_PNG=ON \
             -DBUILD_SHARED_LIBS=OFF \
@@ -96,7 +97,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=../ITK-install-${PYTHON_VERSION_STR}-${_PYTHON_HOST_PLATFORM} \
             ../ITK
-        make install
+        make -j$(sysctl -n hw.ncpu) install
         cd ..
 
     - name: Build samseg for python version ${{ matrix.python-version }} and test
