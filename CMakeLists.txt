@@ -26,7 +26,10 @@ if(NOT pybind11_DIR)
 endif()
 
 # -------- itk --------
-find_package(ITK HINTS ${ITK_DIR} REQUIRED)
+# Asking for just the modules that are used keeps the IO libraries of all the other file formats
+# that ITK knows out of the python bindings
+include(cmake/ITKModules.cmake)
+find_package(ITK HINTS ${ITK_DIR} REQUIRED COMPONENTS ${SAMSEG_ITK_MODULES})
 
 
 
