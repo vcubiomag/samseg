@@ -8,7 +8,7 @@
 #include "vnl/vnl_det.h"
 #include "itkCellInterface.h"
 #include "kvlAtlasMeshAlphaDrawer.h"
-#include "kvlAtlasMeshMultiAlphaDrawer.h"
+#include "kvlAtlasMeshQuantizedMultiAlphaDrawer.h"
 #include "kvlAtlasMeshValueDrawer.h"
 #include "kvlAtlasMeshProbabilityImageStatisticsCollector.h"
 #include "kvlAtlasMeshJacobianDeterminantDrawer.h"
@@ -303,7 +303,6 @@ py::array_t<uint16_t> KvlMesh::RasterizeMesh(std::vector<size_t> size, int class
     // Some typedefs
     typedef kvl::AtlasMeshAlphaDrawer::ImageType  AlphaImageType;
     typedef AlphaImageType::SizeType  SizeType;
-    typedef kvl::AtlasMeshMultiAlphaDrawer::ImageType  MultiAlphasImageType;
 
     // Retrieve input arguments
     kvl::AtlasMesh::ConstPointer constMesh = static_cast< const kvl::AtlasMesh* >( mesh );
@@ -374,63 +373,15 @@ py::array_t<uint16_t> KvlMesh::RasterizeMesh(std::vector<size_t> size, int class
     }
     else
     {
-        // Rasterize all priors simultaneously
+        // Rasterize all priors simultaneously. Voxels outside of the mesh are not computed and stay zero
         const unsigned int  numberOfClasses = mesh->GetPointData()->Begin().Value().m_Alphas.Size();
-        //std::cout << "numberOfClasses: " << numberOfClasses << std::endl;
-
-        //std::cout << "Rasterizing mesh..." << std::flush;
-        kvl::AtlasMeshMultiAlphaDrawer::Pointer  drawer = kvl::AtlasMeshMultiAlphaDrawer::New();
-        drawer->SetRegions( imageSize );
-        //std::cout << "here: " << numberOfClasses << std::endl;
-        drawer->Rasterize( mesh );
-        MultiAlphasImageType::ConstPointer  alphasImage = drawer->GetImage();
-        //std::cout << "done" << std::endl;
-
-
-        // Convert into 4-D Matlab matrix
-        //std::cout << "Converting into Matlab format..." << std::flush;
-
         std::vector<size_t> shape = {imageSize[ 0 ], imageSize[ 1 ], imageSize[ 2 ], numberOfClasses};
+        auto const buffer = new uint16_t[shape[0]*shape[1]*shape[2]*shape[3]]();
 
-        auto const buffer = new uint16_t[shape[0]*shape[1]*shape[2]*shape[3]];
-        auto data = buffer;
+        kvl::AtlasMeshQuantizedMultiAlphaDrawer::Pointer  drawer = kvl::AtlasMeshQuantizedMultiAlphaDrawer::New();
+        drawer->SetBuffer( buffer, imageSize );
+        drawer->Rasterize( mesh );
 
-        for ( int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
-        {
-            // Loop over all voxels
-            itk::ImageRegionConstIterator< MultiAlphasImageType >  alphasIt( alphasImage,
-                                                                             alphasImage->GetBufferedRegion() );
-            for ( ;!alphasIt.IsAtEnd(); ++alphasIt, ++data )
-            {
-                float  probability = 0.0f;
-                if ( alphasIt.Value().sum() == 0 )
-                {
-                    // Outside of mesh so not computed. Let's put that to background
-                    if ( classNumber == 0 )
-                    {
-                        //probability = 1.0f;
-                    }
-                }
-                else
-                {
-                    //*data = alphasIt.Value()[ classNumber ];
-                    probability = alphasIt.Value()[ classNumber ];
-                    if ( probability < 0 )
-                    {
-                        probability = 0.0f;
-                    }
-                    else if ( probability > 1 )
-                    {
-                        probability = 1.0f;
-                    }
-                } // End test if outside mesh area
-
-                *data = static_cast< uint16_t >( probability * 65535 + .5 );
-            }
-
-            //std::cout << "Done" << std::endl;
-        } // End loop over all labels
-        //std::cout << "done" << std::endl;
         return createNumpyArrayFStyle(shape, buffer);
     }  // End test if rasterizing one prior or all priors simultaneously
 

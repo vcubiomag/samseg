@@ -94,6 +94,7 @@ set(SOURCES
   kvlAtlasMeshDeformationOptimizer.cxx
   kvlAtlasMeshLabelImageStatisticsCollector.cxx
   kvlAtlasMeshMultiAlphaDrawer.cxx
+  kvlAtlasMeshQuantizedMultiAlphaDrawer.cxx
   kvlAtlasMeshPositionCostAndGradientCalculator.cxx
   kvlAtlasMeshProbabilityImageStatisticsCollector.cxx
   kvlAtlasMeshRasterizor.cxx
@@ -136,6 +137,7 @@ set(SOURCES_DYN
   kvlAtlasMeshDeformationOptimizer.cxx
   kvlAtlasMeshLabelImageStatisticsCollector.cxx
   kvlAtlasMeshMultiAlphaDrawer.cxx
+  kvlAtlasMeshQuantizedMultiAlphaDrawer.cxx
   kvlAtlasMeshPositionCostAndGradientCalculator.cxx
   kvlAtlasMeshProbabilityImageStatisticsCollector.cxx
   kvlAtlasMeshRasterizor.cxx
