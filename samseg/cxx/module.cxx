@@ -1,6 +1,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include "pyKvlCalculator.h"
+#include "pyKvlGaussianPosteriors.h"
 #include "pyKvlImage.h"
 #include "pyKvlMesh.h"
 #include "pyKvlOptimizer.h"
@@ -180,4 +181,15 @@ PYBIND11_MODULE(gemsbindings, m) {
             ;
     
      m.def("setGlobalDefaultNumberOfThreads", &setGlobalDefaultNumberOfThreads, "Sets the maximum number of threads for ITK.");
+     m.def("computeGaussianPosteriors", &computeGaussianPosteriors,
+           py::arg("data"),
+           py::arg("classPriors"),
+           py::arg("means"),
+           py::arg("choleskyFactors"),
+           py::arg("scalings"),
+           py::arg("mixtureWeights"),
+           py::arg("numberOfGaussiansPerClass"),
+           py::arg("dataWeight") = 1.0,
+           py::arg("priorWeight") = 1.0,
+           "Computes the posteriors of the Gaussians of a mixture model and minus the log likelihood of the data.");
 }

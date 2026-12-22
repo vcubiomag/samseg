@@ -11,6 +11,7 @@ from ..SamsegUtility import coregister
 from ..Affine import initializationOptions
 from ..Samseg import initVisualizer, Samseg
 from ..io import kvlReadSharedGMMParameters
+from ..GMM import GMM
 
 # This is a hack to test an installed wheel
 # Because the test data is not in the wheel
@@ -83,6 +84,41 @@ def tmppath(tmpdir):
 
 def _calc_dice(vol1, vol2):
     return np.sum(vol2[vol1])*2.0 / (np.sum(vol1) + np.sum(vol2))
+
+
+@pytest.mark.parametrize("dataWeight, priorWeight", [(1, 1), (1, 0), (0, 1), (0.5, 2)])
+def test_gaussian_posteriors(dataWeight, priorWeight):
+
+    rng = np.random.default_rng(0)
+    numberOfGaussiansPerClass = [1, 2, 1]
+    numberOfVoxels = 50000
+    gmm = GMM(numberOfGaussiansPerClass, numberOfContrasts=2, useDiagonalCovarianceMatrices=False)
+    gmm.means = rng.normal(size=(4, 2))
+    factors = rng.normal(size=(4, 2, 2))
+    gmm.variances = factors @ factors.transpose(0, 2, 1) + np.eye(2)
+    gmm.mixtureWeights = np.array([1, 0.3, 0.7, 1])
+    data = rng.normal(size=(numberOfVoxels, 2))
+    classPriors = rng.random((numberOfVoxels, 3))
+    classPriors[rng.random((numberOfVoxels, 3)) < 0.3] = 0
+    classPriors /= np.sum(classPriors, axis=1, keepdims=True) + 1e-12
+
+    gaussianPosteriors, minLogLikelihood = gmm.getGaussianPosteriors(data, classPriors, dataWeight, priorWeight)
+
+    # Compare with the posteriors computed from the likelihood of one Gaussian at a time
+    expectedPosteriors = np.zeros((numberOfVoxels, 4))
+    gaussianNumber = 0
+    for classNumber, numberOfComponents in enumerate(numberOfGaussiansPerClass):
+        for _ in range(numberOfComponents):
+            likelihoods = gmm.getGaussianLikelihoods(data, np.expand_dims(gmm.means[gaussianNumber], 1),
+                                                     gmm.variances[gaussianNumber])
+            expectedPosteriors[:, gaussianNumber] = likelihoods ** dataWeight * \
+                (gmm.mixtureWeights[gaussianNumber] * classPriors[:, classNumber]) ** priorWeight
+            gaussianNumber += 1
+    normalizer = np.sum(expectedPosteriors, axis=1) + np.finfo(float).eps
+    expectedPosteriors /= np.expand_dims(normalizer, 1)
+
+    np.testing.assert_allclose(gaussianPosteriors, expectedPosteriors, rtol=1e-10, atol=1e-14)
+    np.testing.assert_allclose(minLogLikelihood, -np.sum(np.log(normalizer)), rtol=1e-12)
 
 
 def test_mni_affine(tmppath, testmni_nii):

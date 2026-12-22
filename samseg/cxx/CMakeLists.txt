@@ -15,6 +15,7 @@ set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "")
 pybind11_add_module(gemsbindings
   module.cxx
   pyKvlCalculator.cxx
+  pyKvlGaussianPosteriors.cxx
   pyKvlImage.cxx
   pyKvlMesh.cxx
   pyKvlOptimizer.cxx

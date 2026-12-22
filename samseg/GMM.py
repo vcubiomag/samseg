@@ -1,5 +1,6 @@
 import numpy as np
 from scipy.stats import invwishart
+from samseg import gems
 
 eps = np.finfo( float ).eps
 
@@ -122,25 +123,14 @@ class GMM:
 
     def getGaussianPosteriors(self, data, classPriors, dataWeight=1, priorWeight=1 ):
 
-        #
-        numberOfVoxels = data.shape[0]
-
-        gaussianPosteriors = np.zeros((numberOfVoxels, self.numberOfGaussians), order='F')
-        for classNumber in range(self.numberOfClasses):
-            classPrior = classPriors[:, classNumber]
-            numberOfComponents = self.numberOfGaussiansPerClass[classNumber]
-            for componentNumber in range(numberOfComponents):
-                gaussianNumber = sum(self.numberOfGaussiansPerClass[:classNumber]) + componentNumber
-                mean = np.expand_dims(self.means[gaussianNumber, :], 1)
-                variance = self.variances[gaussianNumber, :, :]
-
-                gaussianLikelihoods = self.getGaussianLikelihoods(data, mean, variance)
-                gaussianPosteriors[:, gaussianNumber] = gaussianLikelihoods**dataWeight \
-                                        * ( self.mixtureWeights[gaussianNumber] * classPrior )**priorWeight
-        normalizer = np.sum(gaussianPosteriors, axis=1) + eps
-        gaussianPosteriors /= np.expand_dims(normalizer, 1)
-
-        minLogLikelihood = -np.sum(np.log(normalizer))
+        # The loop over the voxels is done in C++, with the same Cholesky factors and scalings
+        # that getGaussianLikelihoods uses
+        choleskyFactors = np.linalg.cholesky(self.variances)
+        sqrtDeterminantsOfVariance = np.prod(np.diagonal(choleskyFactors, axis1=1, axis2=2), axis=1)
+        scalings = 1.0 / (2 * np.pi) ** (self.numberOfContrasts / 2) / sqrtDeterminantsOfVariance
+        gaussianPosteriors, minLogLikelihood = gems.computeGaussianPosteriors(
+            data, classPriors, self.means, choleskyFactors, scalings, self.mixtureWeights,
+            self.numberOfGaussiansPerClass, dataWeight, priorWeight)
 
         return gaussianPosteriors, minLogLikelihood
 
