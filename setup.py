@@ -44,7 +44,7 @@ class build_ext_(build_ext):
                     package_root, 'samseg', 'gems', 'Release', 'gemsbindings.*.pyd'
                 ))
             else:
-                subprocess.run(['make', '-C', tmpdir], check=True)
+                subprocess.run(['make', '-C', tmpdir, f'-j{os.cpu_count() or 1}'], check=True)
                 compiled_lib = glob.glob(os.path.join(
                     package_root, 'samseg', 'gems', 'gemsbindings.cpython-*.so'
                 ))
