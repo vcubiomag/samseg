@@ -89,17 +89,37 @@ AtlasMeshToIntensityImageCostAndGradientCalculator
   m_tetrahedronCnt++;
 #endif
   // Loop over all voxels within the tetrahedron and do The Right Thing  
-  const int  numberOfClasses = alphasInVertex0.Size();
   TetrahedronInteriorConstIterator< LikelihoodFilterType::OutputPixelType >  it( m_LikelihoodFilter->GetOutput(), p0, p1, p2, p3 );
-  for ( unsigned int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
+  if ( it.IsAtEnd() )
     {
-      if (alphasInVertex0[ classNumber ] != 0 || alphasInVertex1[ classNumber ] != 0 || alphasInVertex2[ classNumber ] != 0 || alphasInVertex3[ classNumber ] != 0)
-        it.AddExtraLoading( alphasInVertex0[ classNumber ], 
-                            alphasInVertex1[ classNumber ], 
-                            alphasInVertex2[ classNumber ], 
-                            alphasInVertex3[ classNumber ] );
-    }  
+    return;  
+    }
+  
+  // Only the classes with a non-zero prior somewhere in the tetrahedron contribute
+  const int  numberOfClasses = alphasInVertex0.Size();
+  std::vector< int >  classNumbers;
+  for ( int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
+    {
+    if ( alphasInVertex0[ classNumber ] != 0 || alphasInVertex1[ classNumber ] != 0 || 
+         alphasInVertex2[ classNumber ] != 0 || alphasInVertex3[ classNumber ] != 0 )
+      {
+      it.AddExtraLoading( alphasInVertex0[ classNumber ], 
+                          alphasInVertex1[ classNumber ], 
+                          alphasInVertex2[ classNumber ], 
+                          alphasInVertex3[ classNumber ] );
+      classNumbers.push_back( classNumber );
+      }
+    }
+  const int  numberOfClassesInTetrahedron = classNumbers.size();
     
+  // The accumulators passed in are shared between the tetrahedra of a thread and written through
+  // references, so the sums over the voxels are kept in local variables
+  ThreadAccumDataType  cost = 0.0;
+  AtlasPositionGradientThreadAccumType  gradients[ 4 ];
+  for ( int vertexNumber = 0; vertexNumber < 4; vertexNumber++ )
+    {
+    gradients[ vertexNumber ].Fill( 0.0 );
+    }
   for ( ; !it.IsAtEnd(); ++it )
     {
 #ifdef GEMS_DEBUG_RASTERIZE_VOXEL_COUNT
@@ -108,9 +128,9 @@ AtlasMeshToIntensityImageCostAndGradientCalculator
 #endif
 
     // Skip voxels for which nothing is known
-    if ( it.Value().Size() == 0 )
+    const LikelihoodFilterType::OutputPixelType&  likelihoods = it.Value();
+    if ( likelihoods.Size() == 0 )
       {
-      //std::cout << "Skipping: " << it.Value().Size() << std::endl;
       continue;
       }
       
@@ -119,30 +139,24 @@ AtlasMeshToIntensityImageCostAndGradientCalculator
     double  xGradientBasis = 0.0;
     double  yGradientBasis = 0.0;
     double  zGradientBasis = 0.0;
-    int classIdx = 0; 
-    for ( unsigned int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
+    for ( int i = 0; i < numberOfClassesInTetrahedron; i++ )
       {
-      if (alphasInVertex0[ classNumber ] != 0 || alphasInVertex1[ classNumber ] != 0 || alphasInVertex2[ classNumber ] != 0 || alphasInVertex3[ classNumber ] != 0)
-	{
-        // Get the Gaussian mixture model likelihood of this class at the intensity of this pixel
-        const double mixture = it.Value()[ classNumber ];
+      // Get the Gaussian mixture model likelihood of this class at the intensity of this pixel
+      const double mixture = likelihoods[ classNumbers[ i ] ];
         
-        // Add contribution of the likelihood
-        likelihood += mixture * it.GetExtraLoadingInterpolatedValue( classIdx );
+      // Add contribution of the likelihood
+      likelihood += mixture * it.GetExtraLoadingInterpolatedValue( i );
       
-        //
-        xGradientBasis += mixture * it.GetExtraLoadingNextRowAddition( classIdx );
-        yGradientBasis += mixture * it.GetExtraLoadingNextColumnAddition( classIdx );
-        zGradientBasis += mixture * it.GetExtraLoadingNextSliceAddition( classIdx );
-
-        classIdx++;
-	}
+      //
+      xGradientBasis += mixture * it.GetExtraLoadingNextRowAddition( i );
+      yGradientBasis += mixture * it.GetExtraLoadingNextColumnAddition( i );
+      zGradientBasis += mixture * it.GetExtraLoadingNextSliceAddition( i );
       } // End loop over all classes
       
       
     //  Add contribution to log-likelihood
     likelihood = likelihood + 1e-15; //dont want to divide by zero
-    priorPlusDataCost -= log( likelihood );
+    cost -= log( likelihood );
 
 
     //
@@ -150,29 +164,21 @@ AtlasMeshToIntensityImageCostAndGradientCalculator
     yGradientBasis /= likelihood;
     zGradientBasis /= likelihood;
 
-    // Add contribution to gradient in vertex 0
-    gradientInVertex0[ 0 ] += xGradientBasis * it.GetPi0();
-    gradientInVertex0[ 1 ] += yGradientBasis * it.GetPi0();
-    gradientInVertex0[ 2 ] += zGradientBasis * it.GetPi0();
-
-    // Add contribution to gradient in vertex 1
-    gradientInVertex1[ 0 ] += xGradientBasis * it.GetPi1();
-    gradientInVertex1[ 1 ] += yGradientBasis * it.GetPi1();
-    gradientInVertex1[ 2 ] += zGradientBasis * it.GetPi1();
-    
-    // Add contribution to gradient in vertex 2
-    gradientInVertex2[ 0 ] += xGradientBasis * it.GetPi2();
-    gradientInVertex2[ 1 ] += yGradientBasis * it.GetPi2();
-    gradientInVertex2[ 2 ] += zGradientBasis * it.GetPi2();
-    
-    // Add contribution to gradient in vertex 3
-    gradientInVertex3[ 0 ] += xGradientBasis * it.GetPi3();
-    gradientInVertex3[ 1 ] += yGradientBasis * it.GetPi3();
-    gradientInVertex3[ 2 ] += zGradientBasis * it.GetPi3();
-    
+    const double  pis[ 4 ] = { it.GetPi0(), it.GetPi1(), it.GetPi2(), it.GetPi3() };
+    for ( int vertexNumber = 0; vertexNumber < 4; vertexNumber++ )
+      {
+      gradients[ vertexNumber ][ 0 ] += xGradientBasis * pis[ vertexNumber ];
+      gradients[ vertexNumber ][ 1 ] += yGradientBasis * pis[ vertexNumber ];
+      gradients[ vertexNumber ][ 2 ] += zGradientBasis * pis[ vertexNumber ];
+      }
     
     } // End loop over all voxels within the tetrahedron
 
+  priorPlusDataCost += cost;
+  gradientInVertex0 += gradients[ 0 ];
+  gradientInVertex1 += gradients[ 1 ];
+  gradientInVertex2 += gradients[ 2 ];
+  gradientInVertex3 += gradients[ 3 ];
 
 #ifdef GEMS_DEBUG_RASTERIZE_VOXEL_COUNT
   if (voxelCnt == 0)
