@@ -170,7 +170,8 @@ target_link_libraries(kvlGEMSCommon ${ZLIB_LIBRARIES} ${ITK_LIBRARIES})
 
 # gems library with dynamic meshes.  Needed for `kvlBuildAtlasMesh` but causes
 # samseg to run slower, so only link against `kvlGEMSCommon_dynmesh` when nessesary.
-add_library(kvlGEMSCommon_dynmesh ${SOURCES_DYN})
+# It is left out of the default target, so that it only gets built for the targets that link to it.
+add_library(kvlGEMSCommon_dynmesh EXCLUDE_FROM_ALL ${SOURCES_DYN})
 target_compile_definitions(kvlGEMSCommon_dynmesh PRIVATE -DUSE_DYNAMIC_MESH)
 target_link_libraries(kvlGEMSCommon_dynmesh ${ZLIB_LIBRARIES} ${ITK_LIBRARIES})
 
