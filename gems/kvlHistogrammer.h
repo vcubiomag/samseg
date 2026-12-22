@@ -89,8 +89,12 @@ public :
     return m_BinnedImage;
     }  
     
-  /** */  
+  /** Computes the histogram and the cost for the conditional intensity distributions */  
   void Rasterize( const AtlasMesh* mesh );
+  
+  /** Does the same for the mesh that was rasterized last, without rasterizing it again. 
+      Use this after only the conditional intensity distributions have changed. */  
+  void UpdateHistogram();
   
   
 protected:
@@ -123,6 +127,10 @@ private:
    //
   std::vector< HistogramThreadAccumType >  m_ThreadSpecificHistograms;
   std::vector< ThreadAccumDataType >  m_ThreadSpecificMinLogLikelihoods;
+
+  // Bin number and priors of the voxels that each thread rasterized
+  std::vector< std::vector< int > >  m_ThreadSpecificBinNumbers;
+  std::vector< std::vector< double > >  m_ThreadSpecificPriors;
 
 };
 

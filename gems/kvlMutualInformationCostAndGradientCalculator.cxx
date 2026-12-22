@@ -70,8 +70,15 @@ MutualInformationCostAndGradientCalculator
   double  minLogLikelihood = itk::NumericTraits< double >::max();
   for ( int iterationNumber = 0; iterationNumber < maximumNumberOfIterations; iterationNumber++ )
     {
-    // E-step
-    m_Histogrammer->Rasterize( mesh );
+    // E-step. The priors only depend on the mesh, so there is no need to rasterize it more than once
+    if ( iterationNumber == 0 )
+      {
+      m_Histogrammer->Rasterize( mesh );
+      }
+    else
+      {
+      m_Histogrammer->UpdateHistogram();
+      }
   
 
     // M-step

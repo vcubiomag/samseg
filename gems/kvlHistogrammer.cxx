@@ -206,6 +206,44 @@ Histogrammer
     this->UpdateBinnedImage();
     }  
   
+  // Collect the bin number and the priors of the voxels, separately for each thread so that
+  // different threads never interfere with one another
+  m_ThreadSpecificBinNumbers.resize( this->GetNumberOfThreads() );
+  m_ThreadSpecificPriors.resize( this->GetNumberOfThreads() );
+  for ( int threadNumber = 0; threadNumber < this->GetNumberOfThreads(); threadNumber++ )
+    {
+    m_ThreadSpecificBinNumbers[ threadNumber ].clear();
+    m_ThreadSpecificPriors[ threadNumber ].clear();
+    }
+  Superclass::Rasterize( mesh );
+
+  //
+  this->UpdateHistogram();
+
+}
+
+
+
+//
+//
+//
+void
+Histogrammer
+::UpdateHistogram()
+{
+
+  // Make sure the conditional intensity distributions still match the collected priors
+  const int  numberOfClasses = m_ConditionalIntensityDistributions.size();
+  const int  numberOfThreads = m_ThreadSpecificBinNumbers.size();
+  for ( int threadNumber = 0; threadNumber < numberOfThreads; threadNumber++ )
+    {
+    if ( m_ThreadSpecificPriors[ threadNumber ].size() != 
+         m_ThreadSpecificBinNumbers[ threadNumber ].size() * numberOfClasses )
+      {
+      itkExceptionMacro( << "number of classes in m_ConditionalIntensityDistributions and rasterized mesh don't match" )  
+      }
+    }
+
   // Initialize from a clean slate
   HistogramType  emptyHistogram;
   for ( int classNumber = 0; classNumber < numberOfClasses; ++classNumber )
@@ -224,9 +262,9 @@ Histogrammer
     emptyThreadHistogram.push_back( std::vector< ThreadAccumDataType >( m_NumberOfBins, 0.0 ) );  
     }
 
-  // For each thread, create an empty histogram and cost so that
-  // different threads never interfere with one another
-  for ( int threadNumber = 0; threadNumber < this->GetNumberOfThreads(); threadNumber++ )
+  // The voxels of each thread have their own histogram and cost, so that the result
+  // is the same as when these are computed while rasterizing
+  for ( int threadNumber = 0; threadNumber < numberOfThreads; threadNumber++ )
     {
     // Initialize cost to zero for this thread
     m_ThreadSpecificMinLogLikelihoods.push_back( 0.0 );  
@@ -235,8 +273,39 @@ Histogrammer
     m_ThreadSpecificHistograms.push_back( emptyThreadHistogram );
     } // End loop over threads
     
-  // Now rasterize
-  Superclass::Rasterize( mesh );
+  // Now distribute the voxels over the histogram
+  std::vector< double >  unnormalizedPosterior( numberOfClasses, 0.0 );
+  for ( int threadNumber = 0; threadNumber < numberOfThreads; threadNumber++ )
+    {
+    const std::vector< int >&  binNumbers = m_ThreadSpecificBinNumbers[ threadNumber ];
+    const double*  priors = m_ThreadSpecificPriors[ threadNumber ].data();
+    for ( std::size_t voxelNumber = 0; voxelNumber < binNumbers.size(); voxelNumber++, priors += numberOfClasses )
+      {
+      const int  binNumber = binNumbers[ voxelNumber ];
+
+      //
+      double  denominator = 1e-15;
+      double  weightToDistribute = 1e-15;
+      for ( int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
+        {
+        const double  tmp =  m_ConditionalIntensityDistributions[ classNumber ][ binNumber ] // Likelihood   
+                             *
+                             priors[ classNumber ]; // Prior
+        unnormalizedPosterior[ classNumber ] = tmp;
+        denominator += tmp;
+        weightToDistribute += priors[ classNumber ]; // Prior
+        }
+      m_ThreadSpecificMinLogLikelihoods[ threadNumber ] -= weightToDistribute * log( denominator );
+
+      //
+      for ( int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
+        {
+        m_ThreadSpecificHistograms[ threadNumber ][ classNumber ][ binNumber ] 
+             += weightToDistribute * unnormalizedPosterior[ classNumber ] / denominator;  
+        }
+
+      } // End loop over all voxels of this thread
+    } // End loop over threads
 
   // Collect the results of all threads and copy to final MinLogLikelihood
   for ( int i = 1 ; i < m_ThreadSpecificMinLogLikelihoods.size() ; i++ )
@@ -318,7 +387,8 @@ Histogrammer
                         alphasInVertex2[ classNumber ], 
                         alphasInVertex3[ classNumber ] );
     }
-  std::vector< double >  unnormalizedPosterior( numberOfClasses, 0.0 );
+  std::vector< int >&  binNumbers = m_ThreadSpecificBinNumbers[ threadNumber ];
+  std::vector< double >&  priors = m_ThreadSpecificPriors[ threadNumber ];
   for ( ; !it.IsAtEnd(); ++it )
     {
     //
@@ -331,24 +401,12 @@ Histogrammer
       }  
       
     //
-    double  denominator = 1e-15;
-    double  weightToDistribute = 1e-15;
+    binNumbers.push_back( binNumber );
     for ( int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
       {
-      const double  tmp =  m_ConditionalIntensityDistributions[ classNumber ][ binNumber ] // Likelihood   
-                           *
-                           it.GetExtraLoadingInterpolatedValue( classNumber ); // Prior
-      unnormalizedPosterior[ classNumber ] = tmp;
-      denominator += tmp;
-      weightToDistribute += it.GetExtraLoadingInterpolatedValue( classNumber ); // Prior
+      priors.push_back( it.GetExtraLoadingInterpolatedValue( classNumber ) );
       }
-    m_ThreadSpecificMinLogLikelihoods[ threadNumber ] -= weightToDistribute * log( denominator );
-    for ( int classNumber = 0; classNumber < numberOfClasses; classNumber++ )
-      {
-      m_ThreadSpecificHistograms[ threadNumber ][ classNumber ][ binNumber ] 
-           += weightToDistribute * unnormalizedPosterior[ classNumber ] / denominator;  
-      }
-    
+
     } // End loop over all pixels within tetrahedron  
 
   return true;
